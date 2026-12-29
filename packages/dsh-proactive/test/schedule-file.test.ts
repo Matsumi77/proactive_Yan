@@ -45,21 +45,27 @@ function handle(file: string, overrides: Partial<Alarm> = {}): Alarm {
 }
 
 test("canonicalize: collapses .. and trailing slashes, folds symlinked directories", async () => {
-  assert.equal(await canonicalizeScheduleFile("/a/b/../c.json"), "/a/c.json");
-  assert.equal(await canonicalizeScheduleFile("/a/b/c.json/"), "/a/b/c.json");
-  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-canon-"));
+  const rawDir = mkdtempSync(join(tmpdir(), "dsh-proactive-canon-"));
+  // Normalize through native realpath so a case-mismatched TEMP on Windows
+  // (C:\Temp passed vs C:\temp on disk) never mismatches the expectation.
+  const dir = realpathSync.native(rawDir);
   try {
+    // `..` segments and trailing slashes collapse (`..` built by hand: path.join
+    // would normalize it before the function ever sees it).
+    assert.equal(await canonicalizeScheduleFile(dir + "/a/b/../c.json"), join(dir, "a", "c.json"));
+    assert.equal(await canonicalizeScheduleFile(join(dir, "a", "b", "c.json") + "/"), join(dir, "a", "b", "c.json"));
     const real = join(dir, "real");
     mkdirSync(join(real, ".life"), { recursive: true });
     const link = join(dir, "link");
-    symlinkSync(real, link);
+    // Directory link (junction works unprivileged on Windows, symlink on POSIX).
+    symlinkSync(real, link, "junction");
     // Two spellings of the same physical file must canonicalize identically —
     // otherwise one file could own two handles with two child-id families.
     assert.equal(await canonicalizeScheduleFile(join(link, ".life/w.json")), await canonicalizeScheduleFile(join(real, ".life/w.json")));
     // A directory that does not exist yet still canonicalizes to an absolute path.
-    assert.equal(await canonicalizeScheduleFile(join(dir, "later/.life/w.json")), join(realpathSync(dir), "later/.life/w.json"));
+    assert.equal(await canonicalizeScheduleFile(join(dir, "later/.life/w.json")), join(dir, "later/.life/w.json"));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(rawDir, { recursive: true, force: true });
   }
 });
 

@@ -10,6 +10,7 @@
 
 import { readFileSync } from "node:fs";
 import { writeFile, rename, mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import { canonicalizeTimeZone, DEFAULT_WAKE_PROMPT, isRecord, MAX_PROMPT_LENGTH, sliceCodePoints } from "./domain.js";
 
 export interface QuietHours {
@@ -54,6 +55,15 @@ export interface ProactiveConfig {
   dataDir: string;
 }
 
+/** Portable default data dir: $DSH_HOME/proactive, else ~/.dsh/proactive (never a hardcoded host path). */
+function homeDataDir(): string {
+  const env = typeof process !== "undefined" ? process.env : undefined;
+  if (env !== undefined && typeof env["DSH_HOME"] === "string" && env["DSH_HOME"] !== "") return env["DSH_HOME"] + "/proactive";
+  let home = "";
+  try { home = homedir(); } catch { /* ignore */ }
+  return home !== "" ? home + "/.dsh/proactive" : ".dsh/proactive";
+}
+
 export const DEFAULT_CONFIG: ProactiveConfig = {
   enabled: true,
   maxDeliveriesPerDay: 50,
@@ -65,14 +75,13 @@ export const DEFAULT_CONFIG: ProactiveConfig = {
   defaultPrompt: DEFAULT_WAKE_PROMPT,
   silentWakeCompaction: true,
   schedulePollSeconds: 60,
-  dataDir: "/root/.dsh/proactive"
+  dataDir: homeDataDir()
 };
 
 const TIME_PATTERN = /^(?<hour>[01]\d|2[0-3]):(?<minute>[0-5]\d)$/;
 
 function defaultDataDir(): string {
-  if (typeof process !== "undefined" && process.env["DSH_HOME"]) return process.env["DSH_HOME"] + "/proactive";
-  return DEFAULT_CONFIG.dataDir;
+  return homeDataDir();
 }
 
 /** Parse and normalize one quiet-hours time value ("HH:MM"). */

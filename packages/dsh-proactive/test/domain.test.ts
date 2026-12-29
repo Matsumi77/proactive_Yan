@@ -4,6 +4,7 @@ import {
   canonicalizeTimeZone,
   ProactiveInputError,
   decodeInstant,
+  formatLocalClock,
   instantEpoch,
   inputError,
   internalError,
@@ -16,6 +17,7 @@ import {
   requireFuture,
   resolveAtInput,
   toAlarmView,
+  toToolAlarmView,
   validatePrompt,
   MAX_JITTER_SECONDS,
   type Alarm
@@ -233,4 +235,48 @@ test("error helpers stay closed and stable", () => {
   assert.equal(isToolError({ code: "not_found", message: "m" }), true);
   assert.equal(isToolError({ ok: 1 }), false);
   assert.equal(instantEpoch("2026-09-01T00:00:00.000Z"), Date.parse("2026-09-01T00:00:00.000Z"));
+});
+
+test("formatLocalClock never throws: non-finite / out-of-range epochs yield a plain string", () => {
+  // Regression (qa-reviewer 初审): the catch fallback used to call
+  // new Date(NaN).toISOString() and throw RangeError again.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(formatLocalClock(bad, "UTC"), "invalid time (UTC)");
+    assert.equal(formatLocalClock(bad, "Not/AZone"), "invalid time (UTC)");
+  }
+  // Beyond the Date range: finite input, invalid date fallback -> still a string.
+  const outside = formatLocalClock(8.64e15 + 1e9, "UTC");
+  assert.equal(typeof outside, "string");
+  assert.equal(outside, "invalid time (UTC)");
+  // An unformattable zone on a valid instant falls back to UTC text, never throws.
+  const now = Date.parse("2026-09-01T09:00:00.000Z");
+  assert.equal(formatLocalClock(now, "Not/AZone"), "2026-09-01 09:00:00 (UTC)");
+  // Normal projection stays byte-stable with the framing time format.
+  assert.equal(formatLocalClock(now, "Asia/Tokyo"), "2026-09-01 18:00:00 (+09:00, Asia/Tokyo)");
+});
+
+test("toToolAlarmView tolerates an unparseable stored nextDueAt (state scheduled, countdown 0, string label)", () => {
+  const now = Date.parse("2026-09-01T09:00:00.000Z");
+  const corrupt = v2Alarm({ nextDueAt: "not-a-date" });
+  const view = toToolAlarmView(corrupt, now);
+  assert.equal(view.state, "scheduled", "an unparseable instant is never flagged overdue");
+  assert.equal(view.countdown_seconds, 0, "non-finite countdown clamps to the integer 0");
+  assert.equal(Number.isInteger(view.countdown_seconds), true);
+  assert.equal(typeof view.next_due_local, "string");
+  assert.equal(view.next_due_local, "invalid time (UTC)");
+  // Paused / failed rows with the same corrupt instant stay terminal-view safe.
+  for (const status of ["paused", "failed"] as const) {
+    const row = toToolAlarmView(v2Alarm({ status, nextDueAt: "not-a-date" }), now);
+    assert.equal(row.state, status);
+    assert.equal(row.countdown_seconds, 0);
+    assert.equal(row.next_due_local, "invalid time (UTC)");
+  }
+  // Healthy rows keep the overdue + countdown semantics.
+  const overdue = toToolAlarmView(v2Alarm({ nextDueAt: "2026-08-31T23:30:00.000Z" }), now);
+  assert.equal(overdue.state, "overdue");
+  assert.equal(overdue.countdown_seconds, 0);
+  const future = toToolAlarmView(v2Alarm({ nextDueAt: "2026-09-01T10:00:00.000Z" }), now);
+  assert.equal(future.state, "scheduled");
+  assert.equal(future.countdown_seconds, 3600);
+  assert.equal(future.next_due_local, "2026-09-01 10:00:00 (+00:00, UTC)");
 });

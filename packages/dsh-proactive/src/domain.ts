@@ -30,6 +30,18 @@ export const COMPACTION_MODES: readonly string[] = ["off", "minimal", "aggressiv
 export const MAX_JITTER_SECONDS = 86400;
 /** Hard ceiling for min_idle_seconds: one day. */
 export const MAX_MIN_IDLE_SECONDS = 86400;
+/** Hard ceiling for the optional one-line alarm note (code points). */
+export const MAX_NOTE_LENGTH = 500;
+/** Hard ceiling for the persisted last-wake-error echo (code points). */
+export const MAX_LAST_ERROR_LENGTH = 300;
+/** Hard ceiling for the number of wakes in one spread batch. */
+export const MAX_SPREAD_COUNT = 8;
+/** Default minimum pairwise gap inside a spread window (seconds). */
+export const DEFAULT_SPREAD_MIN_GAP_SECONDS = 300;
+/** Hard ceiling for the spread minimum gap (one day). */
+export const MAX_SPREAD_GAP_SECONDS = 86400;
+/** Hard ceiling for the spread window (ten years). */
+export const MAX_SPREAD_WINDOW_SECONDS = 10 * 365 * 86400;
 
 /**
  * The repo default wake-up instruction: pre-filled into the GUI create form
@@ -39,7 +51,7 @@ export const MAX_MIN_IDLE_SECONDS = 86400;
  * (panel form fallback) share this one source of truth.
  */
 export const DEFAULT_WAKE_PROMPT =
-  "这是一个 heartbeat reminder，你可以选择与用户发送消息。记得完全进入你的人设和情境。如果不希望发送消息，就调用 proactive_reclaim 安静结束。";
+  "这是一个 heartbeat reminder，你可以选择与用户发送消息。记得完全进入你的人设和情境。如果不希望发送消息，就调用 proactive({ op: \"reclaim\" }) 安静结束。";
 
 /** dsh session ids are alphanumeric plus `._-`; anything else (slashes, traversals, spaces, UTF-8) is rejected. */
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -252,6 +264,14 @@ export interface Alarm {
   minIdleSeconds?: number;
   /** Present only for alarms materialized from a schedule file; the file + its handle alarm are their source of truth. */
   declared?: DeclaredSource;
+  /** Optional one-line memo (<= MAX_NOTE_LENGTH code points, no line breaks); shown as its own Note line in the wake framing. */
+  note?: string;
+  /** Shared batch id of alarms created together by one spread create call. */
+  batchId?: string;
+  /** Last wake failure echo (bounded to MAX_LAST_ERROR_LENGTH code points); cleared on a successful wake. */
+  lastError?: string;
+  /** ISO instant of the last wake failure echo. */
+  lastErrorAt?: string;
 }
 
 export interface RunRecord {
@@ -320,6 +340,14 @@ export type AlarmView = {
    * (computed live by the caller from the store, never persisted).
    */
   declaredEntries?: number;
+  /** Optional one-line memo; present only when the alarm carries one. */
+  note?: string;
+  /** Shared batch id (spread creates); present only when the alarm carries one. */
+  batchId?: string;
+  /** Last wake failure echo; present only when the alarm carries one. */
+  lastError?: string;
+  /** ISO instant of the last wake failure echo; present only when the alarm carries one. */
+  lastErrorAt?: string;
 }
 
 export type ProactiveErrorCode =
@@ -686,8 +714,171 @@ export function toAlarmView(alarm: Alarm, now: number): AlarmView {
     ...(alarm.type === "once" && "at" in alarm.trigger ? { at: alarm.trigger["at"] } : {}),
     ...(alarm.timeZone !== undefined ? { timeZone: alarm.timeZone } : {}),
     ...(alarm.declared !== undefined ? { declaredFile: alarm.declared.file, declaredEntry: alarm.declared.entry } : {}),
-    ...(alarm.type === "file" && "file" in alarm.trigger ? { scheduleFile: alarm.trigger["file"] } : {})
+    ...(alarm.type === "file" && "file" in alarm.trigger ? { scheduleFile: alarm.trigger["file"] } : {}),
+    ...(alarm.note !== undefined ? { note: alarm.note } : {}),
+    ...(alarm.batchId !== undefined ? { batchId: alarm.batchId } : {}),
+    ...(alarm.lastError !== undefined ? { lastError: alarm.lastError } : {}),
+    ...(alarm.lastErrorAt !== undefined ? { lastErrorAt: alarm.lastErrorAt } : {})
   };
+}
+
+/** Validate the optional one-line memo: trim, no line breaks, bounded code points. */
+export function validateNote(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") throw new ProactiveInputError("invalid_trigger", "note must be a non-empty string.");
+  if (raw.includes("\n") || raw.includes("\r")) throw new ProactiveInputError("invalid_trigger", "note must be a single line without line breaks.");
+  const note = raw.trim();
+  if (note.length === 0) throw new ProactiveInputError("invalid_trigger", "note must be a non-empty string.");
+  if (Array.from(note).length > MAX_NOTE_LENGTH) {
+    throw new ProactiveInputError("invalid_trigger", "note must be at most {max} characters.".replace("{max}", String(MAX_NOTE_LENGTH)));
+  }
+  return note;
+}
+
+/**
+ * Render one epoch as local wall-clock time with numeric offset and zone,
+ * e.g. `2026-09-10 09:25:51 (+08:00, Asia/Shanghai)` — byte-identical to
+ * framing.formatFramingTime. An unformattable zone falls back to UTC.
+ */
+export function formatLocalClock(epochMs: number, timeZone: string): string {
+  // Never throw: a corrupt/undated nextDueAt (NaN) or an out-of-range epoch
+  // must still yield a plain string (the tool output schema requires one).
+  if (!Number.isFinite(epochMs)) return "invalid time (UTC)";
+  try {
+    const projected = localProjection(makeLocalFormatter(timeZone), epochMs);
+    const offsetSeconds = projected.offset / 1e3;
+    const sign = offsetSeconds < 0 ? "-" : "+";
+    const abs = Math.abs(offsetSeconds);
+    const offsetText = sign + String(Math.floor(abs / 3600)).padStart(2, "0") + ":" + String(Math.floor((abs % 3600) / 60)).padStart(2, "0");
+    const p2 = (value: number): string => String(value).padStart(2, "0");
+    return `${projected.year}-${p2(projected.month)}-${p2(projected.day)} ${p2(projected.hour)}:${p2(projected.minute)}:${p2(projected.second)} (${offsetText}, ${timeZone})`;
+  } catch {
+    const fallback = new Date(epochMs);
+    if (!Number.isFinite(fallback.getTime())) return "invalid time (UTC)";
+    return fallback.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " (UTC)");
+  }
+}
+
+/** Compact model-facing projection of one alarm (the `proactive` tool's view). */
+export interface ToolAlarmView {
+  id: string;
+  session_id: string;
+  state: "scheduled" | "overdue" | "in-flight" | "failed" | "paused" | "completed" | "cancelled";
+  type: AlarmType;
+  next_due_local: string;
+  countdown_seconds: number;
+  prompt: string;
+  note?: string;
+  batch_id?: string;
+  every_seconds?: number;
+  cron?: string;
+  schedule_file?: string;
+  last_error?: string;
+  last_error_at?: string;
+}
+
+export function toToolAlarmView(alarm: Alarm, now: number): ToolAlarmView {
+  // Tolerant of a corrupt stored nextDueAt: an unparseable instant behaves as
+  // "not overdue", countdown 0, and an "invalid time (UTC)" local label — the
+  // view must always satisfy the tool output schema (integer countdown).
+  const dueMs = instantEpoch(alarm.nextDueAt);
+  const dueKnown = Number.isFinite(dueMs);
+  const overdue = alarm.status === "scheduled" && firesAlarm(alarm.type) && dueKnown && dueMs <= now;
+  const state = overdue ? "overdue" : alarm.status;
+  const countdownSeconds = state === "failed" || state === "completed" || state === "cancelled" || !dueKnown
+    ? 0
+    : Math.max(0, Math.floor((dueMs - now) / 1000));
+  return {
+    id: alarm.id,
+    session_id: alarm.ownerSessionId,
+    state,
+    type: alarm.type,
+    next_due_local: formatLocalClock(dueMs, alarm.timeZone ?? "UTC"),
+    countdown_seconds: countdownSeconds,
+    prompt: alarm.prompt,
+    ...(alarm.note !== undefined ? { note: alarm.note } : {}),
+    ...(alarm.batchId !== undefined ? { batch_id: alarm.batchId } : {}),
+    ...(alarm.type === "every" && "everySeconds" in alarm.trigger && typeof alarm.trigger["everySeconds"] === "number" ? { every_seconds: alarm.trigger["everySeconds"] } : {}),
+    ...(alarm.type === "cron" && "expr" in alarm.trigger && typeof alarm.trigger["expr"] === "string" ? { cron: alarm.trigger["expr"] } : {}),
+    ...(alarm.type === "file" && "file" in alarm.trigger && typeof alarm.trigger["file"] === "string" ? { schedule_file: alarm.trigger["file"] } : {}),
+    ...(alarm.lastError !== undefined ? { last_error: alarm.lastError } : {}),
+    ...(alarm.lastErrorAt !== undefined ? { last_error_at: alarm.lastErrorAt } : {})
+  };
+}
+
+/** Validated spread create spec (seconds relative to the create call). */
+export interface SpreadSpec {
+  startInSeconds: number;
+  endInSeconds: number;
+  count: number;
+  minGapSeconds: number;
+}
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+const SPREAD_KEYS: readonly string[] = ["start_in_seconds", "end_in_seconds", "count", "min_gap_seconds"];
+
+/** Validate the spread block: 4 known keys, bounded safe integers, feasible window. */
+export function validateSpread(raw: unknown): SpreadSpec {
+  if (!isRecord(raw)) throw new ProactiveInputError("invalid_trigger", "spread must be an object.");
+  for (const key of Object.keys(raw)) {
+    if (!SPREAD_KEYS.includes(key)) {
+      throw new ProactiveInputError("invalid_trigger", "spread accepts only start_in_seconds, end_in_seconds, count, min_gap_seconds (unknown key: " + key + ").");
+    }
+  }
+  const startInSeconds = raw["start_in_seconds"];
+  if (typeof startInSeconds !== "number" || !Number.isSafeInteger(startInSeconds) || startInSeconds < 1 || startInSeconds > MAX_SPREAD_WINDOW_SECONDS) {
+    throw new ProactiveInputError("invalid_trigger", "spread.start_in_seconds must be an integer in 1..{max}.".replace("{max}", String(MAX_SPREAD_WINDOW_SECONDS)));
+  }
+  const endInSeconds = raw["end_in_seconds"];
+  if (typeof endInSeconds !== "number" || !Number.isSafeInteger(endInSeconds) || endInSeconds <= startInSeconds || endInSeconds > MAX_SPREAD_WINDOW_SECONDS) {
+    throw new ProactiveInputError("invalid_trigger", "spread.end_in_seconds must be an integer greater than start_in_seconds and at most {max}.".replace("{max}", String(MAX_SPREAD_WINDOW_SECONDS)));
+  }
+  const count = raw["count"];
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1 || count > MAX_SPREAD_COUNT) {
+    throw new ProactiveInputError("invalid_trigger", "spread.count must be an integer in 1..{max}.".replace("{max}", String(MAX_SPREAD_COUNT)));
+  }
+  const rawGap = raw["min_gap_seconds"];
+  let minGapSeconds = DEFAULT_SPREAD_MIN_GAP_SECONDS;
+  if (rawGap !== undefined) {
+    if (typeof rawGap !== "number" || !Number.isSafeInteger(rawGap) || rawGap < 1 || rawGap > MAX_SPREAD_GAP_SECONDS) {
+      throw new ProactiveInputError("invalid_trigger", "spread.min_gap_seconds must be an integer in 1..{max}.".replace("{max}", String(MAX_SPREAD_GAP_SECONDS)));
+    }
+    minGapSeconds = rawGap;
+  }
+  const needed = (count - 1) * minGapSeconds;
+  const window = endInSeconds - startInSeconds;
+  if (needed > window) {
+    throw new ProactiveInputError("invalid_trigger", "spread window is too small: (count - 1) * min_gap_seconds = " + String(needed) + " exceeds end_in_seconds - start_in_seconds = " + String(window));
+  }
+  return { startInSeconds, endInSeconds, count, minGapSeconds };
+}
+
+/**
+ * Draw `count` ascending epoch-ms instants inside the spread window, pairwise
+ * >= minGapSeconds apart. Each wake gets an integer-second slot x_i in
+ * [0, slack] (slack = window - (count-1)*gap); slots are sorted and the gap
+ * grid is applied on top: t_i = nowStart + (start + x_i + i*g) * 1000.
+ */
+export function sampleSpreadTimes(nowStart: number, spec: SpreadSpec, random: RandomSource = Math.random): number[] {
+  const g = spec.minGapSeconds;
+  const width = spec.endInSeconds - spec.startInSeconds;
+  const slack = width - (spec.count - 1) * g;
+  const slots: number[] = [];
+  for (let i = 0; i < spec.count; i += 1) {
+    const r = clamp01(random());
+    slots.push(Math.min(slack, Math.floor(r * (slack + 1))));
+  }
+  slots.sort((left, right) => left - right);
+  return slots.map((slot, i) => nowStart + (spec.startInSeconds + slot + i * g) * 1000);
+}
+
+/** New shared batch id for one spread create call. */
+export function newBatchId(nowStart: number, random: RandomSource = Math.random): string {
+  return "batch_" + nowStart.toString(36) + "_" + Math.floor(clamp01(random()) * 1679616).toString(36).padStart(4, "0");
 }
 
 export function internalError(): ToolError {

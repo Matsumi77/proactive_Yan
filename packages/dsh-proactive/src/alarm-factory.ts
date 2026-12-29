@@ -28,10 +28,15 @@ import {
   nextEveryOccurrence,
   requireFuture,
   resolveAtInput,
+  sampleSpreadTimes,
+  newBatchId,
   validateJitterSeconds,
   validateMinIdleSeconds,
+  validateNote,
   validatePrompt,
+  validateSpread,
   inputError,
+  isToolError,
   COMPACTION_MODES,
   DEFAULT_COMPACTION,
   MIN_EVERY_SECONDS,
@@ -42,6 +47,7 @@ import {
   type AlarmType,
   type AtInput,
   type RandomSource,
+  type SpreadSpec,
   type TargetSourceType,
   type ToolError
 } from "./domain.js";
@@ -54,6 +60,8 @@ export const MAX_SCHEDULE_FILE_LENGTH = 512;
 
 export interface CreateSpec {
   prompt: string;
+  /** Optional one-line memo persisted on the alarm. */
+  note?: string;
   kind: "at" | "after" | "every" | "cron" | "file";
   at?: unknown;
   afterSeconds?: number;
@@ -84,15 +92,15 @@ function allocateId(prefix: string): string {
  * when target_mode is resume/fork and no target_session_id was given (v1
  * behaviour — the alarm wakes its creator).
  */
-export function validateCreateArgs(args: Record<string, unknown>, defaultTargetSessionId: string): CreateSpec | ToolError {
+export function validateCreateArgs(args: Record<string, unknown>, defaultTargetSessionId: string, options?: { defaultPrompt?: string }): CreateSpec | ToolError {
   const allowed = new Set([
-    "prompt", "at", "after_seconds", "every_seconds", "cron", "schedule_file", "jitter_seconds",
+    "prompt", "note", "at", "after_seconds", "every_seconds", "cron", "schedule_file", "jitter_seconds",
     "time_zone", "respect_quiet_hours", "target_mode", "target_source",
     "target_session_id", "target_workspace_id", "target_preset_id",
     "target_provider", "target_model", "compaction", "min_idle_seconds"
   ]);
   for (const key of Object.keys(args)) {
-    if (!allowed.has(key)) return { code: "invalid_trigger", message: "the alarm spec accepts only prompt, at, after_seconds, every_seconds, cron, schedule_file, jitter_seconds, time_zone, respect_quiet_hours, target_mode, target_source, target_session_id, target_workspace_id, target_preset_id, target_provider, target_model, compaction, min_idle_seconds." };
+    if (!allowed.has(key)) return { code: "invalid_trigger", message: "the alarm spec accepts only prompt, note, at, after_seconds, every_seconds, cron, schedule_file, jitter_seconds, time_zone, respect_quiet_hours, target_mode, target_source, target_session_id, target_workspace_id, target_preset_id, target_provider, target_model, compaction, min_idle_seconds." };
   }
   const selectors = Number(args["at"] !== undefined) + Number(args["after_seconds"] !== undefined) + Number(args["every_seconds"] !== undefined) + Number(args["cron"] !== undefined) + Number(args["schedule_file"] !== undefined);
   if (selectors !== 1) return { code: "invalid_trigger", message: "the alarm spec requires exactly one of at, after_seconds, every_seconds, cron, or schedule_file." };
@@ -104,11 +112,20 @@ export function validateCreateArgs(args: Record<string, unknown>, defaultTargetS
       return inputError(error);
     }
   }
-  // The prompt is the user's instruction on every alarm; there is no
-  // model-generated "heartbeat" variant anymore, so it is always required.
+  // The prompt is the user's instruction on every alarm. When a caller passes
+  // options.defaultPrompt (the model tool), an omitted prompt falls back to the
+  // host's configured default; panel callers keep it required.
   let prompt: string;
   try {
-    prompt = validatePrompt(args["prompt"]);
+    prompt = args["prompt"] === undefined && options?.defaultPrompt !== undefined
+      ? validatePrompt(options.defaultPrompt)
+      : validatePrompt(args["prompt"]);
+  } catch (error) {
+    return inputError(error);
+  }
+  let note: string | undefined;
+  try {
+    note = validateNote(args["note"]);
   } catch (error) {
     return inputError(error);
   }
@@ -280,7 +297,7 @@ export function validateCreateArgs(args: Record<string, unknown>, defaultTargetS
     if (/[*?]/.test(raw)) {
       return { code: "invalid_trigger", message: "schedule_file accepts exactly ONE literal file path — glob patterns (* and ?) are not supported; create one alarm per file." };
     }
-    return { prompt, kind: "file", scheduleFile: raw, ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
+    return { prompt, ...(note !== undefined ? { note } : {}), kind: "file", scheduleFile: raw, ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
   }
   if (args["after_seconds"] !== undefined) {
     const value = args["after_seconds"];
@@ -290,7 +307,7 @@ export function validateCreateArgs(args: Record<string, unknown>, defaultTargetS
     if (value > MAX_DELAY_SECONDS) {
       return { code: "invalid_trigger", message: "after_seconds must not exceed " + MAX_DELAY_SECONDS + "." };
     }
-    return { prompt, kind: "after", afterSeconds: value, ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
+    return { prompt, ...(note !== undefined ? { note } : {}), kind: "after", afterSeconds: value, ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
   }
   if (args["every_seconds"] !== undefined) {
     const value = args["every_seconds"];
@@ -308,7 +325,7 @@ export function validateCreateArgs(args: Record<string, unknown>, defaultTargetS
     if (jitterSeconds !== undefined && jitterSeconds > value) {
       return { code: "invalid_trigger", message: "jitter_seconds must not exceed every_seconds (" + value + ")." };
     }
-    return { prompt, kind: "every", everySeconds: value, ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
+    return { prompt, ...(note !== undefined ? { note } : {}), kind: "every", everySeconds: value, ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
   }
   if (args["cron"] !== undefined) {
     if (typeof args["cron"] !== "string") return { code: "invalid_trigger", message: "cron must be a five-field expression string." };
@@ -328,9 +345,9 @@ export function validateCreateArgs(args: Record<string, unknown>, defaultTargetS
     } catch (error) {
       return inputError(error);
     }
-    return { prompt, kind: "cron", cron: args["cron"], ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
+    return { prompt, ...(note !== undefined ? { note } : {}), kind: "cron", cron: args["cron"], ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
   }
-  return { prompt, kind: "at", at: args["at"], ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
+  return { prompt, ...(note !== undefined ? { note } : {}), kind: "at", at: args["at"], ...(jitterSeconds !== undefined ? { jitterSeconds } : {}), respectQuietHours, compaction, target, ...(minIdleSeconds !== undefined && minIdleSeconds > 0 ? { minIdleSeconds } : {}), ...(timeZone !== undefined ? { timeZone } : {}) };
 }
 
 /**
@@ -399,6 +416,7 @@ export function buildAlarm(ownerSessionId: string, spec: CreateSpec, nowStart: n
       type,
       trigger,
       prompt: spec.prompt,
+      ...(spec.note !== undefined ? { note: spec.note } : {}),
       respectQuietHours: spec.respectQuietHours,
       compaction: spec.compaction,
       ...(spec.minIdleSeconds !== undefined && spec.minIdleSeconds > 0 ? { minIdleSeconds: spec.minIdleSeconds } : {}),
@@ -411,4 +429,98 @@ export function buildAlarm(ownerSessionId: string, spec: CreateSpec, nowStart: n
       lastRunAt: null
     }
   };
+}
+
+/** Validated spread create spec: one shared batch of one-shot alarms + common delivery knobs. */
+export interface SpreadCreateSpec {
+  prompt: string;
+  note?: string;
+  respectQuietHours: boolean;
+  compaction: AlarmCompaction;
+  target: AlarmTarget;
+  timeZone?: string;
+  minIdleSeconds?: number;
+  spread: SpreadSpec;
+}
+
+const SPREAD_ALLOWED_KEYS: readonly string[] = ["prompt", "note", "spread", "respect_quiet_hours", "min_idle_seconds", "target_session_id", "time_zone"];
+const SPREAD_CONFLICT_TRIGGER_KEYS: readonly string[] = ["at", "after_seconds", "every_seconds", "cron", "schedule_file"];
+
+/** Closed validation of a spread create call (`spread` replaces the single-trigger selectors). */
+export function validateSpreadCreateArgs(args: Record<string, unknown>, defaultTargetSessionId: string, options?: { defaultPrompt?: string }): SpreadCreateSpec | ToolError {
+  for (const key of Object.keys(args)) {
+    if (SPREAD_CONFLICT_TRIGGER_KEYS.includes(key)) {
+      return { code: "invalid_trigger", message: "spread cannot be combined with another trigger." };
+    }
+    if (key === "jitter_seconds") {
+      return { code: "invalid_trigger", message: "jitter_seconds cannot be combined with spread; spread already randomizes the times." };
+    }
+    if (!SPREAD_ALLOWED_KEYS.includes(key)) {
+      return { code: "invalid_trigger", message: "spread accepts only prompt, note, spread, respect_quiet_hours, min_idle_seconds, target_session_id, time_zone." };
+    }
+  }
+  let spread: SpreadSpec;
+  try {
+    spread = validateSpread(args["spread"]);
+  } catch (error) {
+    return inputError(error);
+  }
+  // Reuse the canonical create validation for target/prompt/note/quiet/min_idle/time_zone
+  // so the target dialect has a single source of truth; the trigger arm is a dummy after_seconds.
+  const rest: Record<string, unknown> = { after_seconds: 1 };
+  for (const key of ["prompt", "note", "respect_quiet_hours", "min_idle_seconds", "target_session_id", "time_zone"]) {
+    if (args[key] !== undefined) rest[key] = args[key];
+  }
+  const base = validateCreateArgs(rest, defaultTargetSessionId, options);
+  if (isToolError(base)) return base;
+  return {
+    prompt: base.prompt,
+    ...(base.note !== undefined ? { note: base.note } : {}),
+    respectQuietHours: base.respectQuietHours,
+    compaction: base.compaction,
+    target: base.target,
+    ...(base.timeZone !== undefined ? { timeZone: base.timeZone } : {}),
+    ...(base.minIdleSeconds !== undefined ? { minIdleSeconds: base.minIdleSeconds } : {}),
+    spread
+  };
+}
+
+/**
+ * Materialize one spread batch: sample the instants (injectable random) and
+ * build one independent one-shot alarm per instant, all sharing `batchId`.
+ * No jitter is applied — spread already randomizes the times.
+ */
+export function buildSpreadAlarms(ownerSessionId: string, spec: SpreadCreateSpec, nowStart: number, random: RandomSource = Math.random): { batchId: string; alarms: Alarm[] } | ToolError {
+  try {
+    const batchId = newBatchId(nowStart, random);
+    const stamp = new Date(nowStart).toISOString();
+    const times = sampleSpreadTimes(nowStart, spec.spread, random);
+    const timeZone = spec.timeZone ?? "UTC";
+    const alarms: Alarm[] = times.map((epoch) => {
+      const due = new Date(epoch).toISOString();
+      return {
+        id: allocateId("alarm"),
+        ownerSessionId,
+        target: spec.target,
+        type: "once",
+        trigger: { at: due },
+        prompt: spec.prompt,
+        ...(spec.note !== undefined ? { note: spec.note } : {}),
+        batchId,
+        respectQuietHours: spec.respectQuietHours,
+        compaction: spec.compaction,
+        ...(spec.minIdleSeconds !== undefined && spec.minIdleSeconds > 0 ? { minIdleSeconds: spec.minIdleSeconds } : {}),
+        timeZone,
+        status: "scheduled",
+        nextDueAt: due,
+        createdAt: stamp,
+        updatedAt: stamp,
+        runCount: 0,
+        lastRunAt: null
+      };
+    });
+    return { batchId, alarms };
+  } catch (error) {
+    return inputError(error);
+  }
 }

@@ -31,6 +31,18 @@ import { coldSessionHeaders, createPresetWakePort, createWorkspaceWakePort, live
 export const name = PROACTIVE_PLUGIN;
 export const inject = ["agents", "tools", "sessionPersistence", "workspaceRegistry"];
 
+/**
+ * Root (non-subagent) live agents across host lines: dsh 0.4 dropped
+ * `agents.roots()` in favor of `list()` (which includes subagent-owned
+ * agents); the filter restores the roots semantics. Falls back to `roots()`
+ * on older hosts that still expose it.
+ */
+function rootAgents(agents: unknown): Agent[] {
+  const a = agents as { list?: () => Agent[]; roots?: () => Agent[] };
+  const all = typeof a.list === "function" ? a.list() : (typeof a.roots === "function" ? a.roots() : []);
+  return all.filter((agent) => (agent as unknown as { session?: { header?: { origin?: string } } }).session?.header?.origin !== "subagent");
+}
+
 interface ModelSelectionLike {
   provider?: unknown;
   model?: unknown;
@@ -158,6 +170,9 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
     // Access is defensive: the cordis augmentation for sessionPersistence only
     // exists when dsh-session-persistence types are loaded into the profile.
     sessionPersistence: persistenceService,
+    // dsh 0.4 fork path: ctx.sessionData.open(read) replaces the removed
+    // agents.create({ seed }) arm; absent on hosts without the service.
+    sessionData: ctx.get("sessionData", false) as WakeDriverDeps["sessionData"],
     workspaces,
     presetTargets,
     agentPresets: presetsService,
@@ -185,7 +200,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
   const registered = new WeakSet<Agent>();
   const registerOne = (agent: Agent) => {
     if (registered.has(agent)) return;
-    if (!ctx.agents.roots().includes(agent)) return;
+    if (!rootAgents(ctx.agents).includes(agent)) return;
     registered.add(agent);
     registerProactiveTools(agent.ctx, agent, {
       store,
@@ -203,7 +218,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
     registerOne(agent);
     return undefined;
   });
-  for (const existing of ctx.agents.roots()) {
+  for (const existing of rootAgents(ctx.agents)) {
     registerOne(existing);
   }
 
@@ -266,6 +281,7 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
     stopCreated();
     for (const dispose of extraDisposers) dispose();
     scheduler.stop();
-    await store.persist().catch(() => undefined);
+    // Drain queued alarm transactions, then flush the committed table.
+    await store.flush().catch(() => undefined);
   };
 }

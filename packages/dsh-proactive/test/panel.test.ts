@@ -7,7 +7,7 @@
  * (ownerSessionId); fork/new child wakes appear in the owner's run history.
  */
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,6 +21,12 @@ import { syncScheduleFiles, type SyncSummary } from "../src/schedule-sync.js";
 import { mkdirSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 
 const NOW = Date.parse("2026-08-29T12:00:00.000Z");
+
+/** Harness-made temp dirs; removed once at file end so none leak between runs. */
+const tempDirs: string[] = [];
+after(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 interface Harness {
   store: ProactiveStore;
@@ -37,6 +43,7 @@ async function harness(
   extra: Partial<PanelServiceDeps> = {}
 ): Promise<Harness> {
   const dir = await mkdtemp(join(tmpdir(), "dsh-proactive-panel-"));
+  tempDirs.push(dir);
   const store = new ProactiveStore(dir);
   const config: ProactiveConfig = { ...DEFAULT_CONFIG, quietHours: { ...DEFAULT_CONFIG.quietHours } };
   const drives: { count: number } = { count: 0 };
@@ -614,7 +621,10 @@ test("panel: a file handle stays one row, syncs its children immediately, and fo
     const created = await h.service.action({ action: { kind: "create", sessionId: "sess-a", args: { prompt: "handle", schedule_file: file, target_session_id: "sess-a" } } });
     assert.equal(created.ok, true);
     if (!created.ok) return;
-    const canonical = join(realpathSync(dir), ".life", "wake_schedule.json");
+    // Windows may report TEMP in a different case than the on-disk directory
+    // (C:\Temp vs C:\temp); native realpath returns the on-disk casing, which
+    // matches canonicalizeScheduleFile's realpath-based expectation.
+    const canonical = join(realpathSync.native(dir), ".life", "wake_schedule.json");
     const handle = created.snapshot.alarms[0] as unknown as Record<string, unknown>;
     assert.equal(handle["type"], "file");
     assert.equal(handle["scheduleFile"], canonical);

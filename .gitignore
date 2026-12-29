@@ -9,3 +9,7 @@ packages/dsh-proactive/dist/
 *.log
 .mnemon/
 .dsh-e2e-home/
+
+# local tooling artifacts
+node-compile-cache/
+closeout-manifest-*.json

@@ -53,6 +53,14 @@ export interface AlarmRowDto {
   scheduleFile?: string;
   /** Present on "file" rows only: how many child alarms it currently owns. */
   declaredEntries?: number;
+  /** Optional one-line memo (present only when the alarm carries one). */
+  note?: string;
+  /** Shared batch id (spread batch rows); present only when the alarm carries one. */
+  batchId?: string;
+  /** Last wake failure echo; present only when the alarm carries one. */
+  lastError?: string;
+  /** ISO instant of the last wake failure echo; present only when carried. */
+  lastErrorAt?: string;
 }
 
 export interface PanelSnapshotDto {
@@ -69,6 +77,16 @@ export interface PanelSnapshotDto {
       removed: number;
       skippedPast: number;
       errors: string[];
+    };
+    /**
+     * Outcome of the most recent destructive panel action (purge_history /
+     * cancel_batch), in memory only; any other successful action clears it.
+     */
+    lastAction?: {
+      kind: "purge_history" | "cancel_batch";
+      removed: number;
+      batchId?: string;
+      at: string;
     };
   };
   /**

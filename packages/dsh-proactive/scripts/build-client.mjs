@@ -25,7 +25,7 @@ await build({
 const body = await readFile(outBundle, "utf8");
 const wrapped = [
   "window.__ModuleLoader__.load({",
-  "\tid: \"dsh-proactive\",",
+  "\tid: \"dsh-proactive-yan\",",
   "\tfactory: (require) => {",
   "\t\tvar module = { exports: {} };",
   "\t\tvar exports = module.exports;",

@@ -51,7 +51,7 @@
  */
 
 import type { Context } from "@deepseek-ai/cordis";
-import type { Agent, AgentOptions, ModelSelection, ModelSelectionRef } from "@deepseek-ai/dsh-agent";
+import type { Agent, AgentOptions, ModelSelection } from "@deepseek-ai/dsh-agent";
 import { installModelSelection } from "@deepseek-ai/dsh-agent";
 import type { EpochHeader, SessionEvent, SessionHeader } from "@deepseek-ai/dsh-session";
 import { randomUUID } from "node:crypto";
@@ -67,6 +67,18 @@ import { resolveSessionPresetOf, type PresetWakeDestination, type PresetWakePort
 
 /** Minimum spacing between min-idle re-checks, so a burst of activity cannot spin the scheduler. */
 const MIN_IDLE_RECHECK_MS = 60_000;
+
+/**
+ * Local shape of the mutable model-selection ref the wake driver used to hand
+ * to installModelSelection on dsh ≤0.3. dsh 0.4 retired that overload (the
+ * Agent's own recorded selection projection + AgentOptions now resolve the
+ * route) and dropped the exported type; the pure helper below keeps its
+ * historical contract for importers and tests.
+ */
+export interface ModelSelectionRef {
+  current: ModelSelection | undefined;
+  assembled?: unknown;
+}
 
 // The session preset fold lives in workspace.ts (shared with the
 // preset-source session ranking); re-exported here so existing importers of
@@ -88,7 +100,7 @@ export interface WakeAnalysisResult {
 export type WakeFireResult =
   | { outcome: "ok"; analysis: WakeAnalysisResult; /** The session the wake actually ran in. */ sessionId: string }
   | { outcome: "busy" }
-  | { outcome: "failed"; error: string; sessionId?: string }
+  | { outcome: "failed"; error: string; sessionId?: string; /** Permanent failure: the condition cannot heal on its own (missing session, no completed turn, no fork port). */ permanent?: boolean }
   /** Nothing to wake (workspace/preset source resolved to no eligible session): the scheduler records a skip and advances — no retry, no budget. */
   | { outcome: "skipped"; skipReason: string }
   /** min_idle gate not satisfied yet: the scheduler re-arms at deferUntilMs with no record, no retry count, and no budget cost. */
@@ -130,15 +142,34 @@ export interface AgentsFacade {
   get(sessionId: string): Agent | undefined;
   resume(options: ResumeFacadeOptions): Promise<AgentHandleLike>;
   create(options: CreateFacadeOptions): Promise<AgentHandleLike>;
+  /** dsh 0.4 fork path: adopt a ReadonlySessionData produced by view.fork(). */
+  createFromData?(data: unknown, options?: { agentOptions?: AgentOptions; setup?: WakeSetup }): Promise<AgentHandleLike>;
 }
 
 /**
- * Read-only view of one persisted session, used to fork from a cold parent.
- * The plugin wires this to ctx.sessionPersistence.inspect; the narrow shape
- * keeps the driver independent of dsh-session-persistence internals.
+ * Read-only persistence port over ctx.sessionPersistence (dsh 0.4 removed
+ * `inspect`: a session is opened in read mode, its events read, then the
+ * handle closed). The narrow shape keeps the driver independent of the
+ * service's internals.
  */
-export interface SessionInspectLike {
-  inspect(sessionId: string): Promise<{ meta?: SessionHeader; events: readonly SessionEvent[] }>;
+export interface SessionPersistenceReadPort {
+  open(sessionId: string, mode: "read"): Promise<{ header?: SessionHeader; read(): Promise<{ events: readonly SessionEvent[] }>; close(): Promise<void> }>;
+  stat?(sessionId: string): Promise<unknown | undefined>;
+}
+
+/**
+ * Read-only session-data view able to fork (dsh 0.4): the live session's
+ * `readonlyView()` or ctx.sessionData.open(id, { mode: "read" }).
+ */
+export interface ForkableReadonlySession {
+  header?: SessionHeader;
+  snapshotEvents?(): readonly SessionEvent[];
+  fork(childId: string, options: { at: number; meta?: Record<string, unknown> }): Promise<unknown>;
+}
+
+/** Read-only session-data reader for forking from a cold parent (dsh 0.4 ctx.sessionData). */
+export interface SessionDataPort {
+  open(sessionId: string, options: { mode: "read" }): Promise<ForkableReadonlySession>;
 }
 
 /**
@@ -176,10 +207,9 @@ export interface ResumeFacadeOptions {
 
 export interface CreateFacadeOptions {
   sessionId: string;
-  seed?: readonly SessionEvent[];
   agentOptions?: AgentOptions;
   setup?: WakeSetup;
-  meta?: { cwd?: string; parentSession?: string; seedLength?: number; agentPreset?: string };
+  meta?: { cwd?: string; parentSession?: string; agentPreset?: string };
 }
 
 /** The handle surface we consume (dsh-agent AgentHandle). */
@@ -191,7 +221,9 @@ export interface AgentHandleLike {
 export interface WakeDriverDeps {
   agents: AgentsFacade;
   /** Persisted-session reader for forking from cold parents (optional: fork degrades to failed when absent). */
-  sessionPersistence?: SessionInspectLike;
+  sessionPersistence?: SessionPersistenceReadPort;
+  /** dsh 0.4 session-data reader used to fork from a cold parent (optional: fork degrades to failed when absent). */
+  sessionData?: SessionDataPort;
   /** Workspace destination resolution for workspace-sourced targets (absent -> those alarms fail loudly). */
   workspaces?: WorkspaceWakePort;
   /** Preset destination resolution for preset-sourced targets (absent -> those alarms fail loudly). */
@@ -310,7 +342,12 @@ export class WakeDriver {
   }
 
   private installSelection(agentCtx: unknown, agent: Agent, override?: { provider?: string; model?: string }): void {
-    installModelSelection(agentCtx as Parameters<typeof installModelSelection>[0], this.createWakeSelection(agent, override));
+    // dsh 0.4: installModelSelection(agentCtx) takes only the scoped context
+    // (it owns the model-switch notice listener); the provider/model fallback
+    // rides AgentOptions, and the session's recorded selection wins natively.
+    void agent;
+    void override;
+    installModelSelection(agentCtx as Parameters<typeof installModelSelection>[0]);
   }
 
   /**
@@ -361,30 +398,78 @@ export class WakeDriver {
   }
 
   /**
-   * Events + workspace cwd + preset of a parent session, live agent first,
-   * then persistence. The preset rides the fork child's meta so its header
-   * records the composition its inherited history ran under.
+   * Events + workspace cwd + preset + a forkable read-only view of a parent
+   * session, live agent first, then persistence (dsh 0.4: open read handle,
+   * read events, close in finally; the forkable view comes from
+   * session.readonlyView() or ctx.sessionData.open). The preset rides the
+   * fork child's meta so its header records the composition its inherited
+   * history ran under.
    */
-  private async parentLog(parentId: string): Promise<{ events: readonly SessionEvent[]; cwd?: string; presetId?: string } | undefined> {
+  private async parentLog(parentId: string): Promise<{ events: readonly SessionEvent[]; cwd?: string; presetId?: string; view?: ForkableReadonlySession } | undefined> {
     const live = this.deps.agents.get(parentId);
     if (live !== undefined) {
       const log = sessionLogOf(live.session) as unknown as SessionEvent[];
+      let view: ForkableReadonlySession | undefined;
+      try {
+        const viewFactory = (live.session as unknown as { readonlyView?: () => ForkableReadonlySession }).readonlyView;
+        if (typeof viewFactory === "function") view = viewFactory.call(live.session);
+      } catch {
+        view = undefined;
+      }
+      if (view === undefined && this.deps.sessionData !== undefined) {
+        try {
+          view = await this.deps.sessionData.open(parentId, { mode: "read" });
+        } catch {
+          view = undefined;
+        }
+      }
       return {
         events: log,
         cwd: live.session.header.cwd,
-        presetId: resolveSessionPresetOf({ header: live.session.header, events: log })
+        presetId: resolveSessionPresetOf({ header: live.session.header, events: log }),
+        ...(view !== undefined ? { view } : {})
       };
     }
-    if (this.deps.sessionPersistence === undefined) return undefined;
+    const persistence = this.deps.sessionPersistence;
+    if (persistence === undefined) return undefined;
+    let events: readonly SessionEvent[];
+    let header: SessionHeader | undefined;
     try {
-      const inspected = await this.deps.sessionPersistence.inspect(parentId);
-      return {
-        events: inspected.events,
-        cwd: inspected.meta?.cwd,
-        presetId: inspected.meta === undefined ? undefined : resolveSessionPresetOf({ header: inspected.meta, events: inspected.events })
-      };
+      const handle = await persistence.open(parentId, "read");
+      try {
+        const read = await handle.read();
+        events = read.events;
+        header = handle.header;
+      } finally {
+        await handle.close();
+      }
     } catch {
       return undefined;
+    }
+    let view: ForkableReadonlySession | undefined;
+    if (this.deps.sessionData !== undefined) {
+      try {
+        view = await this.deps.sessionData.open(parentId, { mode: "read" });
+      } catch {
+        view = undefined;
+      }
+    }
+    return {
+      events,
+      ...(header?.cwd !== undefined ? { cwd: header.cwd } : {}),
+      presetId: resolveSessionPresetOf({ header: header ?? {}, events }),
+      ...(view !== undefined ? { view } : {})
+    };
+  }
+
+  /** True only when the persistence service positively reports the session as absent. */
+  private async missingSession(sessionId: string): Promise<boolean> {
+    const persistence = this.deps.sessionPersistence;
+    if (persistence === undefined || typeof persistence.stat !== "function") return false;
+    try {
+      return (await persistence.stat(sessionId)) === undefined;
+    } catch {
+      return false;
     }
   }
 
@@ -731,23 +816,27 @@ export class WakeDriver {
       }
       const parent = await this.parentLog(parentSessionId);
       if (parent === undefined) {
-        return { outcome: "failed", error: "fork unavailable: parent session could not be read", sessionId: parentSessionId };
+        return { outcome: "failed", error: "fork unavailable: parent session could not be read", sessionId: parentSessionId, ...(await this.missingSession(parentSessionId) ? { permanent: true } : {}) };
       }
       const cut = completedTurnCut(parent.events);
       if (cut === 0) {
-        return { outcome: "failed", error: "fork unavailable: parent session has no completed turn", sessionId: parentSessionId };
+        return { outcome: "failed", error: "fork unavailable: parent session has no completed turn", sessionId: parentSessionId, permanent: true };
       }
-      const meta = {
+      // SessionForkOptions.at is the last inherited seq (closed interval); the
+      // events' seqs are contiguous from 0, so a cut of N rows ends at N - 1.
+      const at = cut - 1;
+      const childId = "session-" + randomUUID();
+      const meta: Record<string, unknown> = {
         parentSession: parentSessionId,
-        seedLength: cut,
         ...(parent.cwd !== undefined ? { cwd: parent.cwd } : {}),
         ...(parent.presetId !== undefined ? { agentPreset: parent.presetId } : {})
       };
-      actualSessionId = "session-" + randomUUID();
-      ownedHandle = await this.deps.agents.create({
-        sessionId: actualSessionId,
-        seed: parent.events.slice(0, cut),
-        meta,
+      if (parent.view === undefined || typeof parent.view.fork !== "function" || typeof this.deps.agents.createFromData !== "function") {
+        return { outcome: "failed", error: "fork unavailable: sessionData/readonlyView fork or agents.createFromData is unavailable on this host", sessionId: parentSessionId };
+      }
+      const data = await parent.view.fork(childId, { at, meta });
+      actualSessionId = childId;
+      ownedHandle = await this.deps.agents.createFromData(data, {
         agentOptions: this.agentOptions(),
         setup: (agentCtx, agent) => this.composeAgent(agentCtx, agent)
       });

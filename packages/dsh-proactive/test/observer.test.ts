@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { analyzeWakeTurn, extractTextBlocks, extractReasoningBlocks, truncateSummary, RUN_SUMMARY_MAX_LENGTH, type MinimalEvent } from "../src/observer.js";
+import { analyzeWakeTurn, extractTextBlocks, extractReasoningBlocks, reclaimCallOf, truncateSummary, RUN_SUMMARY_MAX_LENGTH, type MinimalEvent } from "../src/observer.js";
 
 const ev = (type: string, data: Record<string, unknown> = {}): MinimalEvent => ({ type, data });
 
@@ -280,4 +280,90 @@ test("malformed proactive_reclaim arguments JSON yields undefined noReplyReason"
   const analysis = analyzeWakeTurn(events, 0);
   assert.equal(analysis.decision, "no_reply");
   assert.equal(analysis.noReplyReason, undefined);
+});
+
+/* ------------------------------------- unified proactive tool recognition ---- */
+
+test("reclaimCallOf recognizes both the unified proactive(op=reclaim) call and the legacy proactive_reclaim", () => {
+  // Unified tool: only op === "reclaim" is a silence assertion.
+  assert.deepEqual(reclaimCallOf(toolCallWithArgs("proactive", { op: "reclaim", reason: " 没事  " })), { reclaim: true, reason: "没事" });
+  assert.deepEqual(reclaimCallOf(toolCallWithArgs("proactive", { op: "reclaim" })), { reclaim: true });
+  assert.deepEqual(reclaimCallOf(toolCallWithArgs("proactive", { op: "reclaim", reason: "   " })), { reclaim: true });
+  for (const op of ["set", "list", "cancel"]) {
+    assert.deepEqual(reclaimCallOf(toolCallWithArgs("proactive", { op })), { reclaim: false }, "op=" + op + " is an ordinary tool call");
+  }
+  assert.deepEqual(reclaimCallOf(toolCallWithArgs("proactive", {})), { reclaim: false });
+  // Malformed / missing arguments JSON is never a reclaim.
+  assert.deepEqual(reclaimCallOf(ev("tool/call", { name: "proactive", arguments: "{not json" })), { reclaim: false });
+  assert.deepEqual(reclaimCallOf(ev("tool/call", { name: "proactive", arguments: "[]" })), { reclaim: false });
+  assert.deepEqual(reclaimCallOf(ev("tool/call", { name: "proactive" })), { reclaim: false });
+  // Legacy tool: any arguments object reclaims.
+  assert.deepEqual(reclaimCallOf(toolCallWithArgs("proactive_reclaim", { reason: "旧理由" })), { reclaim: true, reason: "旧理由" });
+  assert.deepEqual(reclaimCallOf(toolCall("proactive_reclaim")), { reclaim: true });
+  // Unrelated tools and non tool/call events are never reclaims.
+  assert.deepEqual(reclaimCallOf(toolCall("no_reply")), { reclaim: false });
+  assert.deepEqual(reclaimCallOf(turnStart()), { reclaim: false });
+});
+
+test("proactive(op=reclaim) with a reason folds the silent wake and records the reason", () => {
+  const events: MinimalEvent[] = [
+    turnStart(),
+    toolCallWithArgs("proactive", { op: "reclaim", reason: "用户已离线，无需打扰" }),
+    turnEnd()
+  ];
+  const analysis = analyzeWakeTurn(events, 0);
+  assert.equal(analysis.decision, "no_reply");
+  assert.equal(analysis.budgetDelta, 0);
+  assert.equal(analysis.compactable, true, "proactive({ op: 'reclaim' }) must be compactable");
+  assert.equal(analysis.noReplyReason, "用户已离线，无需打扰");
+  assert.ok(analysis.toolNames.includes("proactive"));
+});
+
+test("proactive(op=reclaim) without a reason still folds, with undefined noReplyReason", () => {
+  const events: MinimalEvent[] = [
+    turnStart(),
+    toolCallWithArgs("proactive", { op: "reclaim" }),
+    turnEnd()
+  ];
+  const analysis = analyzeWakeTurn(events, 0);
+  assert.equal(analysis.decision, "no_reply");
+  assert.equal(analysis.compactable, true);
+  assert.equal(analysis.noReplyReason, undefined);
+});
+
+test("proactive op=set/list/cancel silence keeps the work in context (NOT compactable)", () => {
+  for (const op of ["set", "list", "cancel"]) {
+    const events: MinimalEvent[] = [turnStart(), toolCallWithArgs("proactive", { op }), turnEnd()];
+    const analysis = analyzeWakeTurn(events, 0);
+    assert.equal(analysis.decision, "no_reply");
+    assert.equal(analysis.compactable, false, "op=" + op + " must not trigger compaction");
+    assert.equal(analysis.noReplyReason, undefined);
+  }
+});
+
+test("proactive(op=reclaim) reason is truncated like the legacy tool and stray text still makes it a reply", () => {
+  const longReason = "理由".repeat(RUN_SUMMARY_MAX_LENGTH + 40);
+  const truncated = analyzeWakeTurn([turnStart(), toolCallWithArgs("proactive", { op: "reclaim", reason: longReason }), turnEnd()], 0);
+  assert.equal(truncated.noReplyReason!.length, RUN_SUMMARY_MAX_LENGTH + 1);
+  assert.ok(truncated.noReplyReason!.endsWith("…"));
+
+  const withText = analyzeWakeTurn([turnStart(), assistantText("wait, let me tell you something"), toolCallWithArgs("proactive", { op: "reclaim", reason: "r" }), turnEnd()], 0);
+  assert.equal(withText.decision, "reply");
+  assert.equal(withText.budgetDelta, 1);
+  assert.equal(withText.compactable, false, "visible text before reclaim is an ordinary reply");
+});
+
+test("mixed new/legacy reclaim calls: the first non-empty reason wins", () => {
+  const events: MinimalEvent[] = [
+    turnStart(),
+    toolCallWithArgs("proactive", { op: "reclaim" }),
+    toolCallWithArgs("proactive_reclaim", { reason: "旧工具理由" }),
+    toolCallWithArgs("proactive", { op: "reclaim", reason: "后到理由" }),
+    turnEnd()
+  ];
+  const analysis = analyzeWakeTurn(events, 0);
+  assert.equal(analysis.decision, "no_reply");
+  assert.equal(analysis.compactable, true);
+  assert.equal(analysis.noReplyReason, "旧工具理由");
+  assert.deepEqual(analysis.toolNames, ["proactive", "proactive_reclaim", "proactive"]);
 });

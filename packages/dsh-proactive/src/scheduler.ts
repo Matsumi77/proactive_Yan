@@ -25,7 +25,7 @@
 
 import type { Alarm, RunDecision } from "./domain.js";
 import type { ProactiveConfig } from "./config.js";
-import { firesAlarm, instantEpoch, isRecord, nextDriftingOccurrence } from "./domain.js";
+import { firesAlarm, instantEpoch, isRecord, nextDriftingOccurrence, sliceCodePoints, MAX_LAST_ERROR_LENGTH } from "./domain.js";
 import { nextCronOccurrence } from "./cron.js";
 import { isInQuietHours } from "./config.js";
 import type { ProactiveStore } from "./store.js";
@@ -39,6 +39,11 @@ const QUIET_SKIP_MAX_ITERATIONS = 4096;
 /** Wake-driver outcomes the scheduler translates into alarm transitions. */
 export type WakeOutcome = "ok" | "busy" | "failed" | "skipped" | "defer";
 export type FireResult = "completed" | "advanced" | "skipped" | "deferred" | "retry" | "failed";
+/** Outcome of one atomic in-flight claim attempt (claimInflight). */
+export type ClaimResult =
+  | { kind: "claimed"; alarm: Alarm }
+  | { kind: "stale" }
+  | { kind: "io_error"; error: string };
 
 export interface SchedulerDeps {
   store: ProactiveStore;
@@ -48,7 +53,7 @@ export interface SchedulerDeps {
    * "skipped" = no eligible destination (nothing was woken): the reason rides along for the run record.
    * "failed" carries the driver's error text so the run record states WHY the wake failed (observability: the cordis warn log is not persisted anywhere).
    */
-  runWake: (alarm: Alarm) => Promise<{ outcome: WakeOutcome; sessionId?: string; skipReason?: string; deferUntilMs?: number; error?: string; analysis?: { decision: RunDecision; budgetDelta: number; note?: string; reasoningSummary?: string; replySummary?: string; noReplyReason?: string } }>;
+  runWake: (alarm: Alarm) => Promise<{ outcome: WakeOutcome; sessionId?: string; skipReason?: string; deferUntilMs?: number; error?: string; permanent?: boolean; analysis?: { decision: RunDecision; budgetDelta: number; note?: string; reasoningSummary?: string; replySummary?: string; noReplyReason?: string } }>;
   now?: () => number;
   /** Uniform(0,1) source for jittered repeats; defaults to Math.random. */
   random?: () => number;
@@ -60,8 +65,20 @@ export class ProactiveScheduler {
   private readonly config: ProactiveConfig;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private driveChain: Promise<void> = Promise.resolve();
-  private driveRequested = false;
+  /** True while a drive pass is executing on the chain. */
+  private driveRunning = false;
+  /** A requestDrive() arrived while a pass was running: run one more pass after it settles. */
+  private drivePending = false;
   private stopped = false;
+  /** Boot recovery of in-flight residues happens once, inside the first drive pass. */
+  private bootRecovered = false;
+  /**
+   * Per-alarm in-memory backoff after a claim write hit an IO error (disk
+   * full, read-only FS, ...): the alarm keeps its committed record but is not
+   * re-claimed before this epoch. Never persisted (the disk IS what failed)
+   * and keyed by alarm id so other alarms keep firing normally.
+   */
+  private claimBackoffUntil = new Map<string, number>();
   private retries = new Map<string, number>();
   private recentFires: number[] = [];
 
@@ -72,31 +89,56 @@ export class ProactiveScheduler {
 
   start(): void {
     this.stopped = false;
-    this.recoverInFlight();
     this.requestDrive();
   }
 
   stop(): void {
     this.stopped = true;
+    this.drivePending = false;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
   }
 
-  /** Coalesced tick: at most one drive per macrotask. */
+  /**
+   * Coalesced tick. A pass is single-flight, but a request that arrives WHILE
+   * a pass is running (a wake callback adding an alarm, a timer firing, a
+   * tool writing one) is never dropped: it is remembered and the loop runs
+   * one more pass as soon as the current one settles. Dropping it stranded
+   * alarms whose due instant passed while the previous wake was running.
+   */
   requestDrive(): void {
-    if (this.stopped || this.driveRequested) return;
-    this.driveRequested = true;
+    if (this.stopped) return;
+    if (this.driveRunning) {
+      this.drivePending = true;
+      return;
+    }
+    this.driveRunning = true;
     this.driveChain = this.driveChain
-      .then(() => this.drive().catch((error) => {
-        // A drive pass must never take the chain down (unhandled rejection):
-        // a transient store failure is logged and the next pass re-runs.
-        const message = error instanceof Error ? error.message : String(error);
-        this.deps.log("error", "drive pass failed: " + message);
-      }))
-      .finally(() => {
-        this.driveRequested = false;
+      .then(async () => {
+        try {
+          do {
+            this.drivePending = false;
+            try {
+              await this.drive();
+            } catch (error) {
+              // A drive pass must never take the chain down (unhandled
+              // rejection): a transient store failure is logged and the
+              // next pass re-runs.
+              const message = error instanceof Error ? error.message : String(error);
+              this.deps.log("error", "drive pass failed: " + message);
+            }
+          } while (this.drivePending && !this.stopped);
+        } finally {
+          this.driveRunning = false;
+        }
+        // A request arriving in the final window (after the loop check, before
+        // driveRunning flipped) would still be pending: honor it now.
+        if (this.drivePending && !this.stopped) {
+          this.drivePending = false;
+          this.requestDrive();
+        }
       });
   }
 
@@ -104,16 +146,43 @@ export class ProactiveScheduler {
     return this.deps.now?.() ?? Date.now();
   }
 
-  /** Boot recovery: anything left in-flight resumes as overdue. */
-  private recoverInFlight(): void {
+  /**
+   * Boot recovery: anything left in-flight resumes as overdue. Runs inside
+   * the first drive pass under the store's exclusive commit lock; a failed
+   * write is logged and retried by the next drive pass (nothing was committed).
+   * Returns whether the pass succeeded (true also when nothing needed recovery).
+   */
+  private async recoverInFlight(): Promise<boolean> {
     const nowIso = new Date(this.now()).toISOString();
+    const recovered: Alarm[] = [];
     for (const alarm of this.deps.store.listAlarms()) {
       if (alarm.status !== "in-flight") continue;
-      const recovered: Alarm = { ...alarm, status: "scheduled", nextDueAt: nowIso, updatedAt: nowIso };
-      this.deps.store.replaceAlarm(recovered);
-      this.deps.log("info", "recovered in-flight alarm " + alarm.id);
+      recovered.push({ ...alarm, status: "scheduled", nextDueAt: nowIso, updatedAt: nowIso });
     }
-    void this.deps.store.persist().catch(() => undefined);
+    if (recovered.length === 0) return true;
+    try {
+      await this.deps.store.transactAlarms(() => {
+        for (const alarm of recovered) this.deps.store.replaceAlarm(alarm);
+      });
+      for (const alarm of recovered) this.deps.log("info", "recovered in-flight alarm " + alarm.id);
+      return true;
+    } catch (error) {
+      this.deps.log("error", "recovering in-flight alarms failed to persist: " + (error instanceof Error ? error.message : String(error)));
+      return false;
+    }
+  }
+
+  /**
+   * Effective due instant of one alarm: its stored nextDueAt, pushed to the
+   * claim-backoff floor while an IO-error backoff is armed for it. Both the
+   * due scan and arm() read this one number, so a backed-off alarm is simply
+   * "not due yet" until the retry instant.
+   */
+  private effectiveDue(alarm: Alarm): number {
+    const due = instantEpoch(alarm.nextDueAt);
+    const backoff = this.claimBackoffUntil.get(alarm.id);
+    if (backoff === undefined) return due;
+    return Math.max(due, backoff);
   }
 
   private dueAlarms(now: number): Alarm[] {
@@ -121,8 +190,8 @@ export class ProactiveScheduler {
       .listAlarms()
       // "file" alarms are subscription handles: they never fire, and their
       // nextDueAt is a derived display value (the earliest child wake).
-      .filter((alarm) => alarm.status === "scheduled" && firesAlarm(alarm.type) && instantEpoch(alarm.nextDueAt) <= now)
-      .sort((left, right) => instantEpoch(left.nextDueAt) - instantEpoch(right.nextDueAt));
+      .filter((alarm) => alarm.status === "scheduled" && firesAlarm(alarm.type) && this.effectiveDue(alarm) <= now)
+      .sort((left, right) => this.effectiveDue(left) - this.effectiveDue(right));
   }
 
   private hourlyCapHit(now: number): boolean {
@@ -133,6 +202,11 @@ export class ProactiveScheduler {
 
   private async drive(): Promise<void> {
     if (this.stopped) return;
+    if (!this.bootRecovered) {
+      // Only mark the one-shot boot recovery done once it committed; a
+      // transient write failure is retried by the next pass.
+      if (await this.recoverInFlight()) this.bootRecovered = true;
+    }
     const now = this.now();
     let due = this.dueAlarms(now);
 
@@ -142,8 +216,8 @@ export class ProactiveScheduler {
       this.bootHandled = true;
       if (this.config.bootOverduePolicy !== "fire") {
         for (const alarm of due) {
-          const outcome = await this.applyBootOverdue(alarm, now);
-          if (outcome === "retry") this.deferRetry(alarm, BUSY_RETRY_MS);
+          if (this.stopped) break;
+          await this.applyBootOverdue(alarm, now);
         }
         // The policy pass may have advanced or cancelled alarms: re-derive.
         due = this.dueAlarms(this.now());
@@ -154,10 +228,17 @@ export class ProactiveScheduler {
       if (this.stopped) break;
       // Freshness check: skip entries a previous pass already moved.
       const current = this.deps.store.getAlarm(alarm.id);
-      if (current === undefined || current.status !== "scheduled") continue;
+      if (current === undefined || current.status !== "scheduled") {
+        // The record vanished or left the scheduled set: drop any stale
+        // claim backoff for it.
+        this.claimBackoffUntil.delete(alarm.id);
+        continue;
+      }
       try {
         const result = await this.fireOne(current, this.now());
-        if (result === "retry") this.deferRetry(current, BUSY_RETRY_MS);
+        // Re-read the store first: fireOne persists the failure echo on the
+        // record, and deferring a stale copy would overwrite it.
+        if (result === "retry") await this.deferRetry(this.deps.store.getAlarm(current.id) ?? current, BUSY_RETRY_MS);
       } catch (error) {
         // One bad alarm (corrupt trigger, storage failure, ...) must never
         // take down the whole drive loop: record it failed and move on.
@@ -165,7 +246,7 @@ export class ProactiveScheduler {
         this.deps.log("error", "alarm " + current.id + " failed in drive: " + message);
         await this.recordRun(current, "failed", 0, "exception in drive: " + message).catch(() => undefined);
         this.retries.delete(current.id);
-        this.terminate(current, "failed", "exception in drive");
+        await this.terminate(this.stampFailure(current, message), "failed", "exception in drive");
       }
     }
 
@@ -181,12 +262,12 @@ export class ProactiveScheduler {
     // "drop" cancels/clears without a run.
     if (policy === "notify-only") {
       await this.recordSkip(alarm, "boot overdue: notify-only policy");
-      this.advancePast(alarm, now, "skipped");
+      await this.advancePast(alarm, now, "skipped");
       return "skipped";
     }
     await this.recordSkip(alarm, "boot overdue: drop policy");
-    if (alarm.type !== "once") this.advancePast(alarm, now, "skipped");
-    else this.terminate(alarm, "cancelled", "boot overdue: drop policy");
+    if (alarm.type !== "once") await this.advancePast(alarm, now, "skipped");
+    else await this.terminate(alarm, "cancelled", "boot overdue: drop policy");
     return "skipped";
   }
 
@@ -197,23 +278,42 @@ export class ProactiveScheduler {
       return await this.skipPastQuiet(alarm, now);
     }
     if (this.hourlyCapHit(now)) {
-      this.deflect(alarm, QUIET_DEFER_MS);
+      await this.deflect(alarm, QUIET_DEFER_MS);
       return "skipped";
     }
     if (alarm.respectQuietHours) {
       const used = this.deps.store.budgetFor(new Date(now).toISOString().slice(0, 10));
       if (used >= this.config.maxDeliveriesPerDay) {
         await this.recordSkip(alarm, "daily budget exhausted (" + used + "/" + this.config.maxDeliveriesPerDay + ")");
-        this.advancePast(alarm, now, "skipped");
+        await this.advancePast(alarm, now, "skipped");
         return "skipped";
       }
     }
     // Crash-window semantics (plan 4.7): persist in-flight BEFORE the wake
     // runs. A restart then finds the alarm in-flight and recovers it as due
     // instead of leaving it scheduled-and-due (which would fire it again).
-    const inflight: Alarm = { ...alarm, status: "in-flight", updatedAt: new Date(this.now()).toISOString() };
-    this.deps.store.replaceAlarm(inflight);
-    await this.deps.store.persist().catch(() => undefined);
+    // The claim is ONE atomic transaction against the latest committed
+    // record: an alarm that vanished, was cancelled/edited or is no longer
+    // due by commit time is never woken (a rolled-back batch can never be
+    // delivered as a ghost wake).
+    const claim = await this.claimInflight(alarm, now);
+    if (claim.kind === "io_error") {
+      // The write failed (disk full, read-only FS, ...): nothing was committed
+      // and the wake must NOT run. Back THIS alarm off in memory only (no
+      // store write — the disk is what is failing) so neither arm() nor the
+      // due scan re-attempts it every tick; other alarms are unaffected.
+      this.claimBackoffUntil.set(alarm.id, this.now() + BUSY_RETRY_MS);
+      return "skipped";
+    }
+    // Claimed or stale: the backoff entry (if any) has served its purpose.
+    this.claimBackoffUntil.delete(alarm.id);
+    if (claim.kind === "stale") {
+      // The committed record vanished, was cancelled/edited or is no longer
+      // due at commit time: nothing was written and no wake may run.
+      this.retries.delete(alarm.id);
+      return "skipped";
+    }
+    alarm = claim.alarm;
     const start = this.now();
     const result = await this.deps.runWake(alarm);
     const elapsed = this.now() - start;
@@ -223,35 +323,46 @@ export class ProactiveScheduler {
       this.bumpRetry(alarm);
       if (this.retries.get(alarm.id)! >= this.config.maxRetriesPerFire) {
         await this.recordSkip(alarm, "busy after " + this.config.maxRetriesPerFire + " retries");
-        this.advancePast(alarm, now, "skipped");
+        await this.advancePast(alarm, now, "skipped");
         this.retries.delete(alarm.id);
         return "skipped";
       }
       return "retry";
     }
     if (result.outcome === "defer") {
-      this.deferWakeTo(alarm, result.deferUntilMs ?? this.now() + 1000);
+      await this.deferWakeTo(alarm, result.deferUntilMs ?? this.now() + 1000);
       return "deferred";
     }
     if (result.outcome === "failed") {
       this.bumpRetry(alarm);
       const attempt = this.retries.get(alarm.id)!;
+      const stamped = this.stampFailure(alarm, result.error ?? "wake failed");
       // The driver's error text rides in the note: cordis info/warn never
       // reaches a persisted log, so runs.jsonl is the only durable trace of
       // WHY a wake failed. sessionId goes to its own (last) slot — passing it
       // positionally as the 5th arg once misfiled it into reasoningSummary.
       const reason = result.error !== undefined && result.error !== "" ? ": " + result.error : "";
       await this.recordRun(alarm, "failed", 0, "wake failed (attempt " + attempt + ")" + reason, undefined, undefined, undefined, result.sessionId);
+      // Permanent failures (missing target session, unreadable/corrupt parent...)
+      // never heal on their own: fail closed immediately instead of spinning.
+      if (result.permanent === true) {
+        this.retries.delete(alarm.id);
+        await this.terminate(stamped, "failed", "permanent wake failure");
+        return "failed";
+      }
       if (attempt >= this.config.maxRetriesPerFire) {
         this.retries.delete(alarm.id);
         if (alarm.type === "once") {
-          this.terminate(alarm, "failed", "persistent wake failure");
+          await this.terminate(stamped, "failed", "persistent wake failure");
         } else {
           this.deps.log("warn", "alarm " + alarm.id + " hit max retries; advancing to next occurrence");
-          this.advancePast(alarm, now, "failed");
+          await this.advancePast(stamped, now, "failed");
         }
         return "failed";
       }
+      // Keep retrying, but persist the failure echo so it survives a restart
+      // and stays visible to list/panel while the alarm is still in flight.
+      await this.commitReplace({ ...stamped, status: "in-flight" });
       return "retry";
     }
     if (result.outcome === "skipped") {
@@ -261,13 +372,15 @@ export class ProactiveScheduler {
       // hourly cap or the budget.
       this.retries.delete(alarm.id);
       await this.recordSkip(alarm, result.skipReason ?? "no eligible target session");
-      this.advancePast(alarm, now, "skipped");
+      await this.advancePast(alarm, now, "skipped");
       return "skipped";
     }
     // ok — count successful wakes only, so busy/failed retries do not burn
     // the hourly cap window for unrelated alarms.
     this.recentFires.push(this.now());
     this.retries.delete(alarm.id);
+    // A successful wake clears any earlier failure echo.
+    const cleared = this.stripFailure(alarm);
     const analysis = result.analysis!;
     const actualSessionId = result.sessionId;
     const utcDate = new Date(this.now()).toISOString().slice(0, 10);
@@ -275,13 +388,87 @@ export class ProactiveScheduler {
       await this.deps.store.spendBudget(utcDate, analysis.budgetDelta);
     }
     const note = analysis.note;
-    await this.recordRun(alarm, analysis.decision, analysis.budgetDelta, note, analysis.reasoningSummary, analysis.replySummary, analysis.noReplyReason, actualSessionId);
-    this.advancePast(alarm, now, analysis.decision);
+    await this.recordRun(cleared, analysis.decision, analysis.budgetDelta, note, analysis.reasoningSummary, analysis.replySummary, analysis.noReplyReason, actualSessionId);
+    await this.advancePast(cleared, now, analysis.decision);
     return "advanced";
+  }
+
+  /**
+   * Atomically claim one alarm for this wake: inside a single commit
+   * transaction the latest COMMITTED record is re-read by id and must still
+   * exist, be `scheduled`, still fire alarms, be unchanged since this pass
+   * evaluated it (same nextDueAt + updatedAt) and still be due. Only then is
+   * it swapped to `in-flight` and persisted; the wake runs only after that
+   * commit resolved. If any check fails the transaction writes nothing
+   * (`persistWhen` false) and the result is `stale`; a write failure is
+   * reported separately as `io_error` so the caller can back off instead of
+   * mistaking a broken disk for a stale record (which would spin the due scan).
+   */
+  private async claimInflight(alarm: Alarm, now: number): Promise<ClaimResult> {
+    let claimed: Alarm | undefined;
+    try {
+      await this.deps.store.transactAlarms(() => {
+        claimed = undefined;
+        const current = this.deps.store.getAlarm(alarm.id);
+        if (current === undefined) return false;
+        if (current.status !== "scheduled" || !firesAlarm(current.type)) return false;
+        // The record must be the exact committed version this pass evaluated:
+        // a concurrent edit (new nextDueAt/updatedAt) or state change means
+        // the stale due scan no longer speaks for it.
+        if (current.nextDueAt !== alarm.nextDueAt || current.updatedAt !== alarm.updatedAt) return false;
+        if (!(instantEpoch(current.nextDueAt) <= now)) return false;
+        const next: Alarm = { ...current, status: "in-flight", updatedAt: new Date(this.now()).toISOString() };
+        if (!this.deps.store.replaceAlarm(next)) return false;
+        claimed = next;
+        return true;
+      }, { persistWhen: (written) => written });
+    } catch (error) {
+      // The write failed: nothing was committed (the record stays scheduled)
+      // and the wake must NOT run.
+      const message = error instanceof Error ? error.message : String(error);
+      this.deps.log("error", "alarm " + alarm.id + " could not be claimed for wake: " + message);
+      return { kind: "io_error", error: message };
+    }
+    return claimed === undefined ? { kind: "stale" } : { kind: "claimed", alarm: claimed };
+  }
+
+  /**
+   * Persist one alarm transition through the store's exclusive commit lock.
+   * On a write failure the store restores its table; the scheduler then logs
+   * the failure and still applies the transition in memory — the occurrence
+   * already ran and re-firing it on a broken disk would be a wake storm. The
+   * next successful commit writes the table again.
+   */
+  private async commitReplace(updated: Alarm): Promise<void> {
+    try {
+      await this.deps.store.commitReplaceAlarm(updated);
+    } catch (error) {
+      this.deps.log("error", "alarm " + updated.id + " state change was not persisted: " + (error instanceof Error ? error.message : String(error)));
+      try {
+        this.deps.store.replaceAlarm(updated);
+      } catch {
+        /* another writer currently holds the commit lock; the transition is retried on the next pass */
+      }
+    }
   }
 
   private bumpRetry(alarm: Alarm): void {
     this.retries.set(alarm.id, (this.retries.get(alarm.id) ?? 0) + 1);
+  }
+
+  /** Stamp a wake failure echo onto the alarm (bounded text + ISO instant). */
+  private stampFailure(alarm: Alarm, error: string): Alarm {
+    const stamp = new Date(this.now()).toISOString();
+    const text = typeof error === "string" && error.length > 0 ? error : "wake failed";
+    return { ...alarm, lastError: sliceCodePoints(text, MAX_LAST_ERROR_LENGTH), lastErrorAt: stamp, updatedAt: stamp };
+  }
+
+  /** Drop the failure echo (a successful wake supersedes it). */
+  private stripFailure(alarm: Alarm): Alarm {
+    const copy: Alarm = { ...alarm };
+    delete copy.lastError;
+    delete copy.lastErrorAt;
+    return copy;
   }
 
   private async recordRun(alarm: Alarm, decision: RunDecision, budgetDelta: number, note?: string, reasoningSummary?: string, replySummary?: string, noReplyReason?: string, sessionIdOverride?: string): Promise<void> {
@@ -307,10 +494,9 @@ export class ProactiveScheduler {
   }
 
   /** Once: terminate. every/cron: move to the next occurrence strictly after now. */
-  private advancePast(alarm: Alarm, now: number, _decision: RunDecision): void {
+  private async advancePast(alarm: Alarm, now: number, _decision: RunDecision): Promise<void> {
     const updated = this.advance(alarm, now);
-    this.deps.store.replaceAlarm(updated);
-    void this.deps.store.persist().catch(() => undefined);
+    await this.commitReplace(updated);
   }
 
   private advance(alarm: Alarm, now: number): Alarm {
@@ -325,7 +511,7 @@ export class ProactiveScheduler {
       // Corrupt every data (missing/invalid trigger) must fail closed instead
       // of throwing into the drive loop: mark failed so it leaves the due set.
       if (!isRecord(trigger) || !("everySeconds" in trigger) || typeof trigger["everySeconds"] !== "number" || !Number.isSafeInteger(trigger["everySeconds"])) {
-        return { ...alarm, status: "failed", lastRunAt: stamp, runCount: alarm.runCount + 1, updatedAt: stamp };
+        return { ...alarm, status: "failed", lastError: "corrupt every trigger: everySeconds is missing or invalid", lastErrorAt: stamp, lastRunAt: stamp, runCount: alarm.runCount + 1, updatedAt: stamp };
       }
       // jitterSeconds is an enhancement field: a corrupt/malformed value
       // degrades softly to the deterministic interval instead of killing the
@@ -337,14 +523,14 @@ export class ProactiveScheduler {
       // cron — the expression and zone are the load-bearing parts; a corrupt
       // pair fails closed to "failed" and leaves the due set.
       if (!isRecord(trigger) || !("expr" in trigger) || typeof trigger["expr"] !== "string") {
-        return { ...alarm, status: "failed", lastRunAt: stamp, runCount: alarm.runCount + 1, updatedAt: stamp };
+        return { ...alarm, status: "failed", lastError: "corrupt cron trigger: expr is missing or invalid", lastErrorAt: stamp, lastRunAt: stamp, runCount: alarm.runCount + 1, updatedAt: stamp };
       }
       try {
         const base = nextCronOccurrence(trigger["expr"], alarm.timeZone, now);
         const jitterSeconds = typeof trigger["jitterSeconds"] === "number" && Number.isFinite(trigger["jitterSeconds"]) && trigger["jitterSeconds"] > 0 ? trigger["jitterSeconds"] : undefined;
         nextDueEpoch = base + (jitterSeconds === undefined ? 0 : Math.floor((this.deps.random ?? Math.random)() * jitterSeconds * 1000));
       } catch (error) {
-        return { ...alarm, status: "failed", lastRunAt: stamp, runCount: alarm.runCount + 1, updatedAt: stamp };
+        return { ...alarm, status: "failed", lastError: "corrupt cron trigger: " + (error instanceof Error ? error.message : String(error)), lastErrorAt: stamp, lastRunAt: stamp, runCount: alarm.runCount + 1, updatedAt: stamp };
       }
     }
     return {
@@ -358,22 +544,20 @@ export class ProactiveScheduler {
     };
   }
 
-  private terminate(alarm: Alarm, status: "completed" | "cancelled" | "failed", note: string): void {
+  private async terminate(alarm: Alarm, status: "completed" | "cancelled" | "failed", note: string): Promise<void> {
     const updated: Alarm = { ...alarm, status, updatedAt: new Date().toISOString() };
-    this.deps.store.replaceAlarm(updated);
-    void this.deps.store.persist().catch(() => undefined);
+    await this.commitReplace(updated);
     this.deps.log("info", "alarm " + alarm.id + " -> " + status + " (" + note + ")");
   }
 
   /** Rewind one alarm to now + delay without recording; only used by quiet/cap defers. */
-  private deflect(alarm: Alarm, delayMs: number): void {
+  private async deflect(alarm: Alarm, delayMs: number): Promise<void> {
     const updated: Alarm = {
       ...alarm,
       nextDueAt: new Date(this.now() + delayMs).toISOString(),
       updatedAt: new Date().toISOString()
     };
-    this.deps.store.replaceAlarm(updated);
-    void this.deps.store.persist().catch(() => undefined);
+    await this.commitReplace(updated);
   }
 
   /**
@@ -387,14 +571,14 @@ export class ProactiveScheduler {
   private async skipPastQuiet(alarm: Alarm, now: number): Promise<FireResult> {
     if (alarm.type === "once") {
       await this.recordSkip(alarm, "quiet hours: once alarm due inside the quiet window is dropped");
-      this.advancePast(alarm, now, "skipped");
+      await this.advancePast(alarm, now, "skipped");
       return "skipped";
     }
     const next = this.nextAwakeOccurrence(alarm, now);
     if (next === undefined) {
       // Corrupt trigger: fail closed like advance() does instead of looping.
       this.deps.log("warn", "alarm " + alarm.id + " has a corrupt " + alarm.type + " trigger; marking failed at the quiet-hours gate");
-      this.terminate(alarm, "failed", "corrupt trigger at the quiet-hours gate");
+      await this.terminate(alarm, "failed", "corrupt trigger at the quiet-hours gate");
       return "failed";
     }
     await this.recordSkip(alarm, "quiet hours: skipped " + next.skipped + " occurrence" + (next.skipped === 1 ? "" : "s") + " inside the quiet window");
@@ -402,7 +586,7 @@ export class ProactiveScheduler {
     const trigger = isRecord(alarm.trigger) && "anchor" in alarm.trigger ? { ...alarm.trigger, anchor: stamp } : alarm.trigger;
     // Consume the dropped occurrence like every other skip path does
     // (advancePast): runCount +1, lastRunAt = the dropped instant.
-    this.deps.store.replaceAlarm({
+    await this.commitReplace({
       ...alarm,
       trigger,
       status: "scheduled",
@@ -411,7 +595,6 @@ export class ProactiveScheduler {
       lastRunAt: new Date(now).toISOString(),
       updatedAt: new Date(this.now()).toISOString()
     });
-    void this.deps.store.persist().catch(() => undefined);
     return "skipped";
   }
 
@@ -459,18 +642,16 @@ export class ProactiveScheduler {
   }
 
   /** Defer one due alarm to an absolute time without recording (min-idle gate). */
-  private deferWakeTo(alarm: Alarm, atMs: number): void {
+  private async deferWakeTo(alarm: Alarm, atMs: number): Promise<void> {
     const at = Math.max(atMs, this.now() + 1000);
     const iso = new Date(at).toISOString();
-    this.deps.store.replaceAlarm({ ...alarm, status: "scheduled", nextDueAt: iso, updatedAt: new Date(this.now()).toISOString() });
-    void this.deps.store.persist().catch(() => undefined);
+    await this.commitReplace({ ...alarm, status: "scheduled", nextDueAt: iso, updatedAt: new Date(this.now()).toISOString() });
     this.deps.log("info", "wake " + alarm.id + " deferred to " + iso + " (destination not idle long enough)");
   }
 
-  private deferRetry(alarm: Alarm, delayMs: number): void {
-    const updated: Alarm = { ...alarm, nextDueAt: new Date(this.now() + delayMs).toISOString(), updatedAt: new Date().toISOString() };
-    this.deps.store.replaceAlarm(updated);
-    void this.deps.store.persist().catch(() => undefined);
+  private async deferRetry(alarm: Alarm, delayMs: number): Promise<void> {
+    const updated: Alarm = { ...alarm, status: "scheduled", nextDueAt: new Date(this.now() + delayMs).toISOString(), updatedAt: new Date().toISOString() };
+    await this.commitReplace(updated);
   }
 
   /** Arm a single timer at the nearest due alarm (or explicit deferral). */
@@ -482,13 +663,33 @@ export class ProactiveScheduler {
     if (this.stopped) return;
     const now = this.now();
     let next = Infinity;
+    let dueNow = false;
+    const alive = new Set<string>();
     for (const alarm of this.deps.store.listAlarms()) {
       if (alarm.status !== "scheduled" || !firesAlarm(alarm.type)) continue;
-      const due = instantEpoch(alarm.nextDueAt);
-      if (due > now && due < next) next = due;
+      alive.add(alarm.id);
+      // Effective due: the stored instant or the claim IO backoff floor,
+      // whichever is later (a backed-off alarm arms a BUSY_RETRY_MS timer
+      // instead of the 0ms re-drive a plain due <= now would produce).
+      const due = this.effectiveDue(alarm);
+      if (!Number.isFinite(due)) continue;
+      if (due <= now) {
+        // An alarm whose due instant passed while a previous wake was running
+        // (the clock moved past it mid-pass) must never be dropped to the
+        // future: re-drive on the next macrotask. defer/retry/deflect already
+        // pushed their nextDueAt into the future, so this cannot spin.
+        dueNow = true;
+        continue;
+      }
+      if (due < next) next = due;
     }
-    if (!Number.isFinite(next)) return;
-    const delay = Math.max(0, Math.min(MAX_TIMEOUT_MS, next - now));
+    // Forget claim-backoff entries for alarms that vanished or left the
+    // scheduled set (removed / cancelled / paused); their notes are gone.
+    for (const id of [...this.claimBackoffUntil.keys()]) {
+      if (!alive.has(id)) this.claimBackoffUntil.delete(id);
+    }
+    if (!dueNow && !Number.isFinite(next)) return;
+    const delay = dueNow ? 0 : Math.max(0, Math.min(MAX_TIMEOUT_MS, next - now));
     this.timer = setTimeout(() => {
       this.timer = null;
       this.requestDrive();

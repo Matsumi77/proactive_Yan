@@ -149,6 +149,34 @@ export interface ProactivePanelCopy {
   hostPanelLabel: string;
   /** Intl locale tag used to render instants (zh-CN / en-US). */
   dateTimeLocale: string;
+  /* ---------- M4 usability additions ---------- */
+  typeSpread: string;
+  noteLabel: string;
+  notePlaceholder: string;
+  promptOptionalHint: string;
+  batchLabel: string;
+  batchCount: string;
+  batchCollapse: string;
+  batchExpand: string;
+  cancelBatch: string;
+  confirmCancelBatch: string;
+  clearFailed: string;
+  lastErrorLabel: string;
+  lastErrorAtLabel: string;
+  filterFailed: string;
+  filterHistory: string;
+  purgeHistory: string;
+  confirmPurge: string;
+  countdownDue: string;
+  spreadStart: string;
+  spreadEnd: string;
+  spreadCount: string;
+  spreadMinGap: string;
+  spreadWindowHint: string;
+  spreadErrWindow: string;
+  spreadErrCount: string;
+  spreadErrGap: string;
+  spreadTargetHint: string;
 }
 
 export const zh: ProactivePanelCopy = {
@@ -280,7 +308,34 @@ export const zh: ProactivePanelCopy = {
   confirmCancel: "确认取消这个闹钟？",
   storageCorrupt: "（存储损坏，只读）",
   hostPanelLabel: "全局（设置页）",
-  dateTimeLocale: "zh-CN"
+  dateTimeLocale: "zh-CN",
+  typeSpread: "散布",
+  noteLabel: "短备忘（可选）",
+  notePlaceholder: "一行备忘，如：提醒我喝水",
+  promptOptionalHint: "留空则使用宿主默认唤醒指令",
+  batchLabel: "批次",
+  batchCount: "{n} 条",
+  batchCollapse: "折叠",
+  batchExpand: "展开",
+  cancelBatch: "撤整批",
+  confirmCancelBatch: "确认撤销这一批 {n} 个未触发的闹钟？",
+  clearFailed: "清除",
+  lastErrorLabel: "最近错误",
+  lastErrorAtLabel: "发生时间",
+  filterFailed: "失败",
+  filterHistory: "历史",
+  purgeHistory: "清理历史",
+  confirmPurge: "确认清理 {n} 条已完成/已取消的历史闹钟？",
+  countdownDue: "已到点",
+  spreadStart: "窗口开始（分钟）",
+  spreadEnd: "窗口结束（分钟）",
+  spreadCount: "散布数量（1–8）",
+  spreadMinGap: "最小间隔（秒）",
+  spreadWindowHint: "将在起始 {start} 分钟后到 {end} 分钟后之间散布 {count} 次（最小间隔 {gap} 秒）；回执默认隐藏具体时刻",
+  spreadErrWindow: "窗口无效：开始需 ≥ 0.5 分钟，结束需大于开始（最大窗口 10 年）",
+  spreadErrCount: "数量需为 1–8 的整数",
+  spreadErrGap: "最小间隔需为 1–86400 秒，且 (数量-1)×间隔 不能超过窗口长度",
+  spreadTargetHint: "散布钟固定为「会话」目标：唤醒投递到下列目标会话"
 };
 
 export const en: ProactivePanelCopy = {
@@ -412,5 +467,32 @@ export const en: ProactivePanelCopy = {
   confirmCancel: "Cancel this alarm?",
   storageCorrupt: "(storage corrupt, read-only)",
   hostPanelLabel: "Global (settings page)",
-  dateTimeLocale: "en-US"
+  dateTimeLocale: "en-US",
+  typeSpread: "Spread",
+  noteLabel: "Note (optional)",
+  notePlaceholder: "One-line memo, e.g. drink water",
+  promptOptionalHint: "Leave blank to use the host default wake instruction",
+  batchLabel: "Batch",
+  batchCount: "{n} alarms",
+  batchCollapse: "Collapse",
+  batchExpand: "Expand",
+  cancelBatch: "Cancel batch",
+  confirmCancelBatch: "Cancel all {n} pending alarms in this batch?",
+  clearFailed: "Clear",
+  lastErrorLabel: "Last error",
+  lastErrorAtLabel: "at",
+  filterFailed: "Failed",
+  filterHistory: "History",
+  purgeHistory: "Purge history",
+  confirmPurge: "Purge {n} completed/cancelled history alarms?",
+  countdownDue: "due now",
+  spreadStart: "Window start (minutes)",
+  spreadEnd: "Window end (minutes)",
+  spreadCount: "Wakes (1–8)",
+  spreadMinGap: "Min gap (seconds)",
+  spreadWindowHint: "Scatters {count} wakes between +{start} and +{end} minutes (min gap {gap}s); exact times are hidden by default",
+  spreadErrWindow: "Invalid window: start must be ≥ 0.5 minutes and end must exceed start (max window 10 years)",
+  spreadErrCount: "Count must be an integer from 1 to 8",
+  spreadErrGap: "Min gap must be 1–86400 seconds and (count-1)×gap must fit inside the window",
+  spreadTargetHint: "Spread alarms always target a session: wakes land in the target session below"
 };

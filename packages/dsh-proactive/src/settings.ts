@@ -74,8 +74,9 @@ const MAX_RETRIES_PER_FIRE = 10;
 const MAX_SET_PROMPT_LENGTH = 20000;
 
 /**
- * Closed validation for the proactive_update_settings tool: an open patch of
- * snake_case keys, each optional; at least one key must be present. Returns
+ * Closed validation for the panel's `update_config` settings patch (formerly
+ * the `proactive_update_settings` tool): an open patch of snake_case keys,
+ * each optional; at least one key must be present. Returns
  * ONLY the keys that were supplied (partial), so an update never clobbers
  * other live settings. Numeric ranges mirror the resolveConfig clamps exactly
  * (tighter than the settings UI schema where they differ), so a tool-written
@@ -87,7 +88,7 @@ const MAX_SET_PROMPT_LENGTH = 20000;
  */
 export function validateSettingsPatch(raw: unknown): { patch: Partial<HotConfig> } | ToolError {
   if (!isRecord(raw) || Object.keys(raw).length === 0) {
-    return { code: "invalid_trigger", message: "proactive_update_settings requires at least one setting to update." };
+    return { code: "invalid_trigger", message: "settings patch requires at least one field to update." };
   }
   const allowed = new Set([
     "enabled", "max_deliveries_per_day", "quiet_hours",
@@ -97,7 +98,7 @@ export function validateSettingsPatch(raw: unknown): { patch: Partial<HotConfig>
   ]);
   for (const key of Object.keys(raw)) {
     if (!allowed.has(key)) {
-      return { code: "invalid_trigger", message: "proactive_update_settings accepts only " + [...allowed].join(", ") + "." };
+      return { code: "invalid_trigger", message: "settings patch accepts only " + [...allowed].join(", ") + "." };
     }
   }
   const patch: Partial<HotConfig> = {};
@@ -205,32 +206,23 @@ export interface SettingsWire {
 }
 
 /**
- * Register the namespace on ctx.settings when the service is composed and
- * hot-apply every resolved change onto the live config snapshot. Missing
- * settings (headless profiles) degrades to a logged no-op; the plugin never
- * hard-depends on the GUI surface.
+ * dsh 0.4 removed settings.register: the settings page is driven by profile
+ * entries carrying a schemastery Config, which a plain 4-function plugin
+ * cannot obtain. Degrade gracefully: tell the settings service this plugin
+ * has no auto page (never self-register a namespace), log one info line, and
+ * keep the panel UI (settings.section slot) plus all tools/scheduling alive.
  */
 export function wireSettings(ctx: Context, config: ProactiveConfig): SettingsWire {
-  const settings = (ctx as unknown as { get: (name: string, strict?: boolean) => unknown }).get("settings", false);
-  if (settings === undefined || settings === null || typeof (settings as { register?: unknown })["register"] !== "function") {
-    ctx.logger.info("dsh-proactive: no settings service composed; configuration UI and hot-reload disabled.");
-    return { installed: false };
+  const settings = (ctx as unknown as { get: (name: string, strict?: boolean) => unknown }).get("settings", false) as { configure?: (options?: { auto?: boolean }) => unknown } | undefined;
+  const configure = settings?.configure;
+  if (typeof configure === "function") {
+    try {
+      configure.call(settings, { auto: false });
+    } catch {
+      /* declaring no auto page is best-effort */
+    }
   }
-  try {
-    const scope = (settings as { register: (ns: string, schema: unknown, options?: object) => { get: () => HotConfig; watch: (cb: (next: HotConfig) => void) => () => void } })["register"](
-      "proactive",
-      proactiveSettingsSchema,
-      { base: hotSubset(config) }
-    );
-    const dispose = scope.watch((next) => {
-      const changed = applyHotConfig(config, next);
-      ctx.logger.info("dsh-proactive: settings changed" + (changed ? " — hot-applied." : " (no effective change)."));
-    });
-    applyHotConfig(config, scope.get());
-    ctx.logger.info("dsh-proactive: settings namespace `proactive` registered; configuration hot-reload enabled.");
-    return { installed: true, dispose };
-  } catch (error) {
-    ctx.logger.warn("dsh-proactive: settings registration failed: " + (error instanceof Error ? error.message : String(error)));
-    return { installed: false };
-  }
+  ctx.logger.info("dsh-proactive: settings.register unavailable on dsh 0.4; settings panel hot-reload disabled (panel UI via settings.section slot still works).");
+  void config;
+  return { installed: false };
 }

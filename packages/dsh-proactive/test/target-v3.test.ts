@@ -231,10 +231,10 @@ function presetDeps(live: readonly LiveFake[], opts: {
     } : {}),
     ...(opts.cache !== undefined ? {
       projectionCache: {
-        cachedSnapshot: (header: SessionHeaderLike) => {
+        checkpointRowsForHeader: (header: SessionHeaderLike) => {
           const row = opts.cache!.rows.get(header.id);
           if (row === undefined) return undefined;
-          return { values: { sessionListMetadata: row } };
+          return { sessionListMetadata: { ver: 1, seq: 0, val: row } };
         }
       } as never
     } : {}),
@@ -293,6 +293,25 @@ test("resolvePresetWakeTarget: cold-only match, exclusions, and recency", async 
   assert.ok(!("error" in target));
   if ("error" in target) return;
   assert.deepEqual(target, { kind: "session", sessionId: "s-seeded" }, "seeded headers carry no cache row -> conservatively visible and newest");
+});
+
+test("resolvePresetWakeTarget: cold rows rank by the cache row's lastPromptAt via checkpointRowsForHeader", async () => {
+  const deps = presetDeps([], {
+    cold: [
+      { id: "s-cold-old", createdAt: 100, agentPreset: "dev" },
+      { id: "s-cold-prompted", createdAt: 200, agentPreset: "dev" }
+    ],
+    cache: {
+      rows: new Map([
+        ["s-cold-old", { blank: false, lastPromptAt: 100 }],
+        ["s-cold-prompted", { blank: false, lastPromptAt: 900 }]
+      ])
+    }
+  });
+  const target = await resolvePresetWakeTarget(deps, "dev");
+  // updatedAt = max(createdAt, lastPromptAt): 900 beats 200 even though the
+  // prompted session was created earlier.
+  assert.deepEqual(target, { kind: "session", sessionId: "s-cold-prompted" });
 });
 
 test("resolvePresetWakeTarget: plugin-created products are excluded unless adopted", async () => {
@@ -513,7 +532,7 @@ test("wake: new mode with a missing workspace fails closed without creating", as
   }
 });
 
-test("wake: new mode provider/model override threads into agentOptions and the fixed selection", async () => {
+test("wake: new mode provider/model override threads into agentOptions and the installed switch listener (dsh 0.4)", async () => {
   const h = await wakeHarness({
     presets: { defaultId: "standard", mount: async () => undefined }
   });
@@ -522,25 +541,28 @@ test("wake: new mode provider/model override threads into agentOptions and the f
     assert.equal(fire.outcome, "ok");
     const created = h.created();
     assert.ok(created !== undefined);
-    // Full override: AgentOptions carry it AND the installed selection is
-    // fixed (never falls through to the base modelSelection).
+    // dsh 0.4: AgentOptions carry the full override; installModelSelection
+    // only owns the switch-notice listener.
     assert.deepEqual(created.agentOptions, { provider: "cpa", model: "gemini-3-flash" });
     assert.equal(typeof created.setup, "function");
 
     // Execute the real setup against a scoped context, then drive the
-    // request waterfall: the override must win over the seed route.
+    // pre-step waterfall: the base route differs from the recorded header, so
+    // the switch notice must be prepended.
     const agentCtx = new Context();
     Object.defineProperty(agentCtx, "agent", { value: h.fakeAgent, configurable: true });
     await (created.setup as (ctx: Context, agent: Agent) => unknown)(agentCtx, h.fakeAgent);
-    const waterfall = (agentCtx as unknown as { waterfall: (subject: unknown, name: string, ...args: unknown[]) => Promise<unknown> }).waterfall;
-    // system-prompt/assemble snapshots the fixed selection, then
-    // agent/request stamps it over the seed route (the platform contract).
-    const assembled = (await waterfall(agentCtx, "system-prompt/assemble", {}, {}, () => Promise.resolve({ variables: {} }))) as { variables: Record<string, unknown> };
-    assert.deepEqual(assembled.variables, { provider: "cpa", model: "gemini-3-flash" });
-    const request = (await waterfall(agentCtx, "agent/request", { turn: 1, step: 1 }, () => Promise.resolve({ provider: "seed", model: "seed", maxTokens: 64 }))) as { provider: string; model: string; maxTokens: number };
-    assert.equal(request.provider, "cpa");
-    assert.equal(request.model, "gemini-3-flash");
-    assert.equal(request.maxTokens, 64);
+    const events = agentCtx as unknown as { waterfall: (...args: unknown[]) => Promise<unknown> };
+    const admitted = { role: "user", content: [{ type: "text", text: "wake" }], source: { kind: "user" } };
+    const decision = (await events.waterfall(
+      "agent/pre-step",
+      { agent: h.fakeAgent, messages: [], turn: 1, step: 2, signal: new AbortController().signal, modelSelection: { provider: "cpa", model: "gemini-3-flash" } },
+      () => Promise.resolve({ kind: "enter", messages: [admitted] })
+    )) as { kind: string; messages: Array<{ content: Array<{ text?: string }>; source?: { kind?: string } }> };
+    assert.equal(decision.messages.length, 2, "route change prepends the model-switch notice");
+    assert.equal(decision.messages[0], admitted, "without a trailing snapshot the notice follows the admitted input");
+    assert.equal(decision.messages[1].source?.kind, "model-selection");
+    assert.ok((decision.messages[1].content[0].text ?? "").includes("model changed"));
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }

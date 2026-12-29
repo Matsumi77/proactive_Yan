@@ -11,13 +11,14 @@
  * host-panel pseudo session when none is selected).
  */
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ProactiveHostTransport, type PanelSnapshotDto, type WorkspaceInfo } from "./host-api.js";
 import { EMPTY_SOURCE, bindSource, type WorkspacesSource } from "./workspaces-source.js";
-import { createArgsFromForm, type PanelCreateForm } from "../panel/contract.js";
+import { createArgsFromForm, spreadArgsFromForm, type PanelCreateForm } from "../panel/contract.js";
 import { MAX_PROMPT_LENGTH } from "../domain.js";
 import {
   AlarmTable, CreateForm, HOST_PANEL_SESSION, LoadingBlock,
+  cancellableBatchCount, purgeableCount,
   defaultPromptOf, fmtSession, formFromAlarm, newAlarmForm,
   type AlarmRow, type RunRow
 } from "./sections.js";
@@ -94,14 +95,22 @@ export function ProactivePanel(props: ProactivePanelProps): React.ReactElement {
   // the prop itself is constant for a given mount.
   const currentSession = props.useSessions?.((state) => state.current) ?? "";
 
+  // Monotonic snapshot sequence: a slow reload/SSE pull that resolves after a
+  // newer action response (or a newer reload) must never overwrite the fresher
+  // snapshot.
+  const snapshotSeq = useRef(0);
+
   const reload = useCallback(async () => {
+    const seq = ++snapshotSeq.current;
     try {
       const next = await transport.stateForHost();
+      if (seq !== snapshotSeq.current) return;
       setSnapshot(next.snapshot);
       setKnownSessions(new Map(next.sessions.map((session) => [session.id, session.title])));
       setSessionCwds(new Map(next.sessions.filter((session) => session.cwd !== undefined).map((session) => [session.id, session.cwd as string])));
       setError(null);
     } catch (reason) {
+      if (seq !== snapshotSeq.current) return;
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   }, [transport]);
@@ -113,8 +122,10 @@ export function ProactivePanel(props: ProactivePanelProps): React.ReactElement {
    * lingering next to the error message.
    */
   const refresh = useCallback(async () => {
+    const seq = ++snapshotSeq.current;
     try {
       const next = await transport.stateForHost();
+      if (seq !== snapshotSeq.current) return;
       setSnapshot(next.snapshot);
     } catch {
       /* keep the current snapshot and the error banner */
@@ -131,10 +142,14 @@ export function ProactivePanel(props: ProactivePanelProps): React.ReactElement {
 
   const run = useCallback(async (action: Parameters<typeof transport.action>[0]) => {
     if (busy) return;
+    // Invalidate any reload/refresh already in flight: the action response is newer.
+    snapshotSeq.current += 1;
     setBusy(true);
     setError(null);
     try {
       const next = await transport.actionForHost(action);
+      // Invalidate reloads that started while the action was in flight.
+      snapshotSeq.current += 1;
       setSnapshot(next.snapshot);
       setKnownSessions(new Map(next.sessions.map((session) => [session.id, session.title])));
       setSessionCwds(new Map(next.sessions.filter((session) => session.cwd !== undefined).map((session) => [session.id, session.cwd as string])));
@@ -172,11 +187,17 @@ export function ProactivePanel(props: ProactivePanelProps): React.ReactElement {
   }, [currentSession, knownWorkspaces, sessionCwds]);
 
   const submitCreate = useCallback(async () => {
-    await run({ kind: "create", sessionId: ownerForCreate(form), args: createArgsFromForm(form) });
+    const sessionId = ownerForCreate(form);
+    if (form.kind === "spread") {
+      await run({ kind: "create_spread", sessionId, args: spreadArgsFromForm(form) });
+      return;
+    }
+    await run({ kind: "create", sessionId, args: createArgsFromForm(form) });
   }, [run, form, ownerForCreate]);
 
   const submitEdit = useCallback(async () => {
-    if (editingId === null) return;
+    // Editing an existing alarm never creates a spread batch: spread is create-only.
+    if (editingId === null || form.kind === "spread") return;
     await run({ kind: "edit", id: editingId, args: createArgsFromForm(form) });
   }, [run, editingId, form]);
 
@@ -340,13 +361,22 @@ export function ProactivePanel(props: ProactivePanelProps): React.ReactElement {
       <div className="dshp-card">
         <div className="dshp-card-head">
           <span>{copy.alarmsTitle}</span>
-          <span className="dshp-cell-dim" title={sync !== undefined && sync.errors.length > 0 ? sync.errors.join("\n") : undefined}>
-            {snapshot?.server.corrupt === true ? copy.storageCorrupt : ""}
-            {snapshot?.server.corrupt === true && sync !== undefined ? " · " : ""}
-            {sync !== undefined
-              ? copy.syncLast + ": h" + sync.handles + " +" + sync.created + " ~" + sync.updated + " -" + sync.removed + " err" + sync.errors.length
-              : ""}
-          </span>
+          <div className="dshp-btn-row">
+            <span className="dshp-cell-dim" title={sync !== undefined && sync.errors.length > 0 ? sync.errors.join("\n") : undefined}>
+              {snapshot?.server.corrupt === true ? copy.storageCorrupt : ""}
+              {snapshot?.server.corrupt === true && sync !== undefined ? " · " : ""}
+              {sync !== undefined
+                ? copy.syncLast + ": h" + sync.handles + " +" + sync.created + " ~" + sync.updated + " -" + sync.removed + " err" + sync.errors.length
+                : ""}
+            </span>
+            <button className="dshp-btn dshp-btn-sm" disabled={busy || purgeableCount(alarms) === 0}
+              onClick={() => {
+                const n = purgeableCount(alarms);
+                if (n > 0 && confirm(copy.confirmPurge.replace("{n}", String(n)))) void run({ kind: "purge_history" });
+              }}>
+              {copy.purgeHistory} ({purgeableCount(alarms)})
+            </button>
+          </div>
         </div>
         <div className="dshp-card-body" style={{ padding: 0 }}>
           {loading ? (
@@ -355,6 +385,10 @@ export function ProactivePanel(props: ProactivePanelProps): React.ReactElement {
             <AlarmTable alarms={alarms} runsByAlarm={runsByAlarm} showSession busy={busy} copy={copy}
               onToggle={(id) => { void run({ kind: "toggle", id }); }}
               onCancel={(id) => { if (confirm(copy.confirmCancel)) void run({ kind: "cancel", id }); }}
+              onCancelBatch={(batchId) => {
+                const n = cancellableBatchCount(alarms, batchId);
+                if (n > 0 && confirm(copy.confirmCancelBatch.replace("{n}", String(n)))) void run({ kind: "cancel_batch", batchId });
+              }}
               onFire={(id) => { void run({ kind: "fire", id }); }}
               onEdit={(id) => openEdit(id)}
               onCopyId={(sessionId) => { void copyId(sessionId); }} />

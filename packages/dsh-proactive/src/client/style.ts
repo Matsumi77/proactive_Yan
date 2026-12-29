@@ -42,6 +42,8 @@ const STYLESHEET = String.raw`
   --dshp-text-tertiary: var(--dsw-alias-label-tertiary, #71717a);
   --dshp-text-dimmed: var(--dsw-alias-label-dimmed, #a1a1aa);
   --dshp-accent: var(--dsw-alias-brand-primary, #4f46e5);
+  --dshp-accent-fg: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-layer-1, #ffffff));
+  --dshp-accent-hover: var(--dsw-alias-button-primary-hover, var(--dshp-accent));
   --dshp-success: var(--dsw-alias-state-success-primary, #16a34a);
   --dshp-error: var(--dsw-alias-state-error-primary, #dc2626);
   --dshp-warn: var(--dsw-alias-state-warn-label, #d97706);
@@ -201,9 +203,12 @@ const STYLESHEET = String.raw`
 .dshp-panel .dshp-btn-primary {
   background: var(--dshp-accent);
   border-color: var(--dshp-accent);
-  color: #fff;
+  color: var(--dshp-accent-fg);
 }
-.dshp-panel .dshp-btn-primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--dshp-accent); }
+.dshp-panel .dshp-btn-primary:hover:not(:disabled) {
+  background: var(--dshp-accent-hover);
+  border-color: var(--dshp-accent-hover);
+}
 .dshp-panel .dshp-btn-danger { color: var(--dshp-error); }
 .dshp-panel .dshp-btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--dshp-error) 8%, transparent);
@@ -316,11 +321,14 @@ const STYLESHEET = String.raw`
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--dsw-alias-switch-thumb, #ffffff);
   box-shadow: 0 1px 2px rgba(0,0,0,0.2);
   transition: transform 0.15s ease;
 }
-.dshp-panel .dshp-switch input:checked + .dshp-switch-track + .dshp-switch-thumb { transform: translateX(14px); }
+.dshp-panel .dshp-switch input:checked + .dshp-switch-track + .dshp-switch-thumb {
+  transform: translateX(14px);
+  background: var(--dshp-accent-fg);
+}
 
 /* ---------- alarm table toolbar (filter / sort) ---------- */
 .dshp-panel .dshp-toolbar {
@@ -442,6 +450,72 @@ const STYLESHEET = String.raw`
   padding: 34px 14px;
   color: var(--dshp-text-dimmed);
   font-size: 12.5px;
+}
+
+/* ---------- state filter tabs (all / active / failed / history) ---------- */
+.dshp-panel .dshp-filter-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.dshp-panel .dshp-tab-active,
+.dshp-panel .dshp-tab-active:hover:not(:disabled) {
+  background: var(--dshp-accent);
+  border-color: var(--dshp-accent);
+  color: var(--dshp-accent-fg);
+}
+
+/* ---------- note headline + countdown + failed-row error echo ---------- */
+.dshp-panel .dshp-cell-note {
+  font-weight: 600;
+  color: var(--dshp-text);
+}
+.dshp-panel .dshp-countdown {
+  font-family: var(--dshp-font-mono);
+  font-size: 11px;
+  color: var(--dshp-text-tertiary);
+  margin-top: 2px;
+}
+.dshp-panel .dshp-error-inline {
+  margin-top: 3px;
+  color: var(--dshp-error);
+  font-size: 11.5px;
+  font-family: var(--dshp-font-mono);
+  white-space: normal;
+  word-break: break-word;
+  max-width: 360px;
+}
+.dshp-panel .dshp-table tbody tr.dshp-row-failed td {
+  background: color-mix(in srgb, var(--dshp-error) 6%, transparent);
+}
+.dshp-panel .dshp-table tbody tr.dshp-row-failed td:first-child {
+  box-shadow: inset 3px 0 0 var(--dshp-error);
+}
+.dshp-panel .dshp-table tbody tr.dshp-row-failed:hover td {
+  background: color-mix(in srgb, var(--dshp-error) 10%, transparent);
+}
+
+/* ---------- spread batch grouping header row ---------- */
+.dshp-panel .dshp-table tbody tr.dshp-batch-row td {
+  background: color-mix(in srgb, var(--dshp-accent) 5%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--dshp-accent) 25%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--dshp-accent) 25%, transparent);
+  padding: 6px 10px;
+}
+.dshp-panel .dshp-table tbody tr.dshp-batch-row:hover td {
+  background: color-mix(in srgb, var(--dshp-accent) 8%, transparent);
+}
+.dshp-panel .dshp-batch-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dshp-panel .dshp-batch-label {
+  font-family: var(--dshp-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dshp-accent);
 }
 .dshp-panel .dshp-spinner {
   width: 15px;

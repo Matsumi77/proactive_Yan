@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
-import { Session, deriveEventMessage, type EpochHeader } from "@deepseek-ai/dsh-session";
+import { deriveEventMessage, type EpochHeader } from "@deepseek-ai/dsh-session";
 import { ToolCallId, ReasoningEffortId, createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
-import { WakeDriver, createWakeSelectionRef, selectionFromHeader, completedTurnCut, sessionLogOf, lastEventEpoch, type AgentHandleLike, type AgentPresetsPort, type AgentsFacade, type CreateFacadeOptions, type WakeFireResult } from "../src/wake.js";
+import { WakeDriver, createWakeSelectionRef, selectionFromHeader, completedTurnCut, sessionLogOf, lastEventEpoch, type AgentHandleLike, type AgentPresetsPort, type AgentsFacade, type CreateFacadeOptions, type ForkableReadonlySession, type SessionPersistenceReadPort, type WakeFireResult } from "../src/wake.js";
 import type { WorkspaceWakePort } from "../src/workspace.js";
 import { ProactiveStore } from "../src/store.js";
 import { resolveConfig } from "../src/config.js";
 import type { Alarm } from "../src/domain.js";
+import { createFakeSession, type FakeSession } from "./support.js";
 
 function alarm(id = "a1", target: Alarm["target"] = { mode: "resume", sessionId: "s1" }, overrides: Partial<Alarm> = {}): Alarm {
   return {
@@ -48,7 +49,7 @@ function makeFakeAgent(rec: FakeRecording, opts: { busy?: boolean; failWhenIdle?
       rec.messages.push({ message });
       rec.activeDuringFollowup = true; // driver must still count this wake as active
       events.push({ type: "turn/start", data: { turn: 1 } });
-      events.push({ type: "tool/call", data: { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive_reclaim", arguments: "{}" } });
+      events.push({ type: "tool/call", data: { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim" }) } });
       events.push({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
     },
     runMaintenance: async (task: () => Promise<unknown>) => {
@@ -133,7 +134,7 @@ test("cold wake resumes the session, frames the message, and can be silent", asy
     assert.equal(h.rec.messages.length, 1);
     const text = extractText(h.rec.messages[0].message);
     assert.ok(text.startsWith("[dsh-proactive wake cold1 once cold]"), "v3 minimal header expected, got: " + text.slice(0, 60));
-    assert.ok(text.includes("proactive_reclaim(reason) as your ONLY action"));
+    assert.ok(text.includes("proactive({ op: \"reclaim\", reason }) as your ONLY action"));
     assert.ok(text.includes("进水提醒"));
     assert.equal(h.driver.isActiveWake("s1"), false); // cleared after the wake
   } finally {
@@ -227,7 +228,21 @@ test("completedTurnCut mirrors the host fork boundary (last turn/end, cut to nex
   assert.equal(completedTurnCut(withTail), 3);
 });
 
-test("fork target creates a child session seeded with the parent's completed history", async () => {
+interface ForkCall {
+  childId: string;
+  options: { at: number; meta?: Record<string, unknown> };
+}
+
+function forkableView(calls: ForkCall[], result: unknown = { forked: true }): ForkableReadonlySession {
+  return {
+    fork: async (childId, options) => {
+      calls.push({ childId, options });
+      return result;
+    }
+  };
+}
+
+test("fork target branches the parent's completed history via readonlyView().fork + agents.createFromData (dsh 0.4)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
   const store = new ProactiveStore(dir);
@@ -240,15 +255,26 @@ test("fork target creates a child session seeded with the parent's completed his
     { type: "assistant/message", seq: 2 },
     { type: "turn/end", seq: 3, data: { reason: { kind: "completed" } } }
   ];
+  const forks: ForkCall[] = [];
   const parentAgent = {
-    session: { id: "parent", events: parentEvents, header: { version: 0, id: "parent", createdAt: 0, cwd: "/work", agentPreset: "general" } }
+    session: {
+      id: "parent",
+      events: parentEvents,
+      header: { version: 4, id: "parent", createdAt: 0, cwd: "/work", agentPreset: "general" },
+      readonlyView: () => forkableView(forks, { forked: "live" })
+    }
   } as unknown as Agent;
-  let captured: CreateFacadeOptions | undefined;
+  let created: { data: unknown; options?: { agentOptions?: unknown; setup?: unknown } } | undefined;
+  let createCalls = 0;
   const agents: AgentsFacade = {
     get: (id: string) => (id === "parent" ? parentAgent : undefined) as never,
     resume: async () => { throw new Error("unused"); },
-    create: async (options) => {
-      captured = options;
+    create: async () => {
+      createCalls += 1;
+      throw new Error("agents.create must not be used for fork on dsh 0.4");
+    },
+    createFromData: async (data, options) => {
+      created = { data, options };
       const handle: AgentHandleLike = { agent: childAgent, dispose: async () => undefined };
       return handle;
     }
@@ -257,30 +283,34 @@ test("fork target creates a child session seeded with the parent's completed his
   try {
     const fire = await driver.fire(alarm("fork1", { mode: "fork", sessionId: "parent" }));
     assert.equal(fire.outcome, "ok");
-    assert.ok(captured !== undefined);
-    assert.equal(captured.seed?.length, 4); // whole completed prefix
-    assert.equal(captured.meta?.parentSession, "parent");
-    assert.equal(captured.meta?.seedLength, 4);
-    assert.equal(captured.meta?.cwd, "/work");
-    assert.equal(captured.meta?.agentPreset, "general"); // child inherits the parent's composition
-    assert.ok(captured.sessionId.startsWith("session-"));
+    assert.equal(createCalls, 0, "fork must never route through agents.create (seed was removed in 0.4)");
+    assert.equal(forks.length, 1);
+    const childId = forks[0].childId;
+    assert.ok(childId.startsWith("session-"));
+    // SessionForkOptions.at is the closed-interval last inherited seq: the
+    // 4-event completed prefix ends at seq 3.
+    assert.deepEqual(forks[0].options, { at: 3, meta: { parentSession: "parent", cwd: "/work", agentPreset: "general" } });
+    assert.ok(created !== undefined);
+    assert.deepEqual(created.data, { forked: "live" });
+    assert.deepEqual(created.options?.agentOptions, { provider: "test", model: "x" });
+    assert.equal(typeof created.options?.setup, "function");
     // Bookkeeping: the fork child is recorded so workspace/preset resolvers
     // never capture it (its human history is inherited, not adopted).
-    assert.equal(store.createdSessionKind(captured.sessionId), "fork");
+    assert.equal(store.createdSessionKind(childId), "fork");
     if (fire.outcome === "ok") {
-      assert.equal(fire.sessionId, captured.sessionId);
+      assert.equal(fire.sessionId, childId);
     }
-    assert.equal(driver.isActiveWake(captured.sessionId), false); // child cleared after the wake
+    assert.equal(driver.isActiveWake(childId), false); // child cleared after the wake
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("fork target fails when the parent has no completed turn", async () => {
+test("fork target fails permanently when the parent has no completed turn", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
   const store = new ProactiveStore(dir);
-  const emptyParent = { session: { id: "parent", events: [{ type: "user/message", seq: 0 }], header: { version: 0, id: "parent", createdAt: 0 } } } as unknown as Agent;
+  const emptyParent = { session: { id: "parent", events: [{ type: "user/message", seq: 0 }], header: { version: 4, id: "parent", createdAt: 0 } } } as unknown as Agent;
   const agents: AgentsFacade = {
     get: (id: string) => (id === "parent" ? emptyParent : undefined) as never,
     resume: async () => { throw new Error("unused"); },
@@ -290,13 +320,16 @@ test("fork target fails when the parent has no completed turn", async () => {
   try {
     const fire = await driver.fire(alarm("fork0", { mode: "fork", sessionId: "parent" }));
     assert.equal(fire.outcome, "failed");
-    if (fire.outcome === "failed") assert.ok(fire.error.includes("no completed turn"));
+    if (fire.outcome === "failed") {
+      assert.ok(fire.error.includes("no completed turn"));
+      assert.equal(fire.permanent, true, "a parent without a completed turn can never heal on retry");
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("fork from a cold parent reads the persisted log for the seed", async () => {
+test("fork from a cold parent reads via sessionPersistence.open(read) -> read() -> close() and forks via sessionData.open", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
   const store = new ProactiveStore(dir);
@@ -307,20 +340,43 @@ test("fork from a cold parent reads the persisted log for the seed", async () =>
     { type: "turn/start", seq: 1 },
     { type: "turn/end", seq: 2, data: { reason: { kind: "completed" } } }
   ];
-  let captured: CreateFacadeOptions | undefined;
+  const trace: string[] = [];
+  const forks: ForkCall[] = [];
+  const persistence: SessionPersistenceReadPort = {
+    open: async (sessionId, mode) => {
+      trace.push("open:" + sessionId + ":" + mode);
+      return {
+        header: { version: 4, id: "parent", createdAt: 0, cwd: "/persisted", agentPreset: "general" } as never,
+        read: async () => {
+          trace.push("read");
+          return { events: persistedEvents as never };
+        },
+        close: async () => {
+          trace.push("close");
+        }
+      };
+    }
+  };
+  const sessionData = {
+    open: async (sessionId: string, options: { mode: "read" }) => {
+      trace.push("sessionData:" + sessionId + ":" + options.mode);
+      return forkableView(forks, { forked: "cold" });
+    }
+  };
+  let created: { data: unknown } | undefined;
   const agents: AgentsFacade = {
     get: () => undefined as never,
     resume: async () => { throw new Error("unused"); },
-    create: async (options) => {
-      captured = options;
+    create: async () => { throw new Error("must not be called for fork"); },
+    createFromData: async (data) => {
+      created = { data };
       return { agent: childAgent, dispose: async () => undefined };
     }
   };
   const driver = new WakeDriver({
     agents,
-    sessionPersistence: {
-      inspect: async () => ({ events: persistedEvents as never, meta: { version: 0, id: "parent" as never, createdAt: 0, cwd: "/persisted", agentPreset: "general" } } as never)
-    },
+    sessionPersistence: persistence,
+    sessionData,
     modelSelection: () => undefined,
     store,
     config: cfg,
@@ -329,11 +385,86 @@ test("fork from a cold parent reads the persisted log for the seed", async () =>
   try {
     const fire = await driver.fire(alarm("forkcold", { mode: "fork", sessionId: "parent" }));
     assert.equal(fire.outcome, "ok");
-    assert.ok(captured !== undefined);
-    assert.equal(captured.seed?.length, 3);
-    assert.equal(captured.meta?.seedLength, 3);
-    assert.equal(captured.meta?.cwd, "/persisted");
-    assert.equal(captured.meta?.agentPreset, "general"); // cold parent's preset survives into the child
+    assert.deepEqual(trace, ["open:parent:read", "read", "close", "sessionData:parent:read"], "the read handle must be closed in finally before forking");
+    assert.equal(forks.length, 1);
+    assert.deepEqual(forks[0].options, { at: 2, meta: { parentSession: "parent", cwd: "/persisted", agentPreset: "general" } });
+    assert.deepEqual(created?.data, { forked: "cold" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fork target fails closed (non-permanent) when the fork ports are unavailable", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
+  const cfg = resolveConfig(dir);
+  const store = new ProactiveStore(dir);
+  // Live parent with a completed turn but no readonlyView, and no createFromData on the facade.
+  const parentAgent = {
+    session: {
+      id: "parent",
+      events: [
+        { type: "turn/start", seq: 0 },
+        { type: "turn/end", seq: 1, data: { reason: { kind: "completed" } } }
+      ],
+      header: { version: 4, id: "parent", createdAt: 0 }
+    }
+  } as unknown as Agent;
+  const agents: AgentsFacade = {
+    get: (id: string) => (id === "parent" ? parentAgent : undefined) as never,
+    resume: async () => { throw new Error("unused"); },
+    create: async () => { throw new Error("must not be called"); }
+  };
+  const driver = new WakeDriver({ agents, modelSelection: () => undefined, store, config: cfg, log: () => undefined });
+  try {
+    const fire = await driver.fire(alarm("forknoport", { mode: "fork", sessionId: "parent" }));
+    assert.equal(fire.outcome, "failed");
+    if (fire.outcome === "failed") {
+      assert.ok(fire.error.includes("fork unavailable"));
+      assert.notEqual(fire.permanent, true, "missing host ports may heal after a host upgrade; keep retrying");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fork target marks a missing cold parent as permanent only when persistence.stat reports it absent", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
+  const cfg = resolveConfig(dir);
+  const store = new ProactiveStore(dir);
+  const agents: AgentsFacade = {
+    get: () => undefined as never,
+    resume: async () => { throw new Error("unused"); },
+    create: async () => { throw new Error("must not be called"); }
+  };
+  const failOpen = async (): Promise<never> => { throw new Error("ENOENT: no such session"); };
+  const missing = new WakeDriver({
+    agents,
+    sessionPersistence: { open: failOpen, stat: async () => undefined },
+    modelSelection: () => undefined,
+    store,
+    config: cfg,
+    log: () => undefined
+  });
+  const ambiguous = new WakeDriver({
+    agents,
+    sessionPersistence: { open: failOpen, stat: async () => ({ id: "present" }) },
+    modelSelection: () => undefined,
+    store,
+    config: cfg,
+    log: () => undefined
+  });
+  try {
+    const gone = await missing.fire(alarm("forkgone", { mode: "fork", sessionId: "missing" }));
+    assert.equal(gone.outcome, "failed");
+    if (gone.outcome === "failed") {
+      assert.ok(gone.error.includes("parent session could not be read"));
+      assert.equal(gone.permanent, true, "stat() positively reports the parent absent -> permanent");
+    }
+    const flaky = await ambiguous.fire(alarm("forkflaky", { mode: "fork", sessionId: "missing" }));
+    assert.equal(flaky.outcome, "failed");
+    if (flaky.outcome === "failed") {
+      assert.notEqual(flaky.permanent, true, "a transient read failure on a present session must stay retryable");
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -359,7 +490,7 @@ test("new target creates an empty child session and wakes it there", async () =>
     const fire = await driver.fire(alarm("new1", { mode: "new" }));
     assert.equal(fire.outcome, "ok");
     assert.ok(captured !== undefined);
-    assert.equal(captured.seed, undefined);
+    assert.equal("seed" in captured, false, "dsh 0.4 agents.create rejects a seed option");
     assert.equal(captured.meta, undefined);
     assert.ok(captured.sessionId.startsWith("session-"));
     if (fire.outcome === "ok") assert.equal(fire.sessionId, captured.sessionId);
@@ -386,7 +517,11 @@ test("new target without a workspace inherits the owner session's cwd", async ()
   const driver = new WakeDriver({
     agents,
     sessionPersistence: {
-      inspect: async () => ({ events: [] as never, meta: { version: 0, id: "s1" as never, createdAt: 0, cwd: "/root/agents/luna", agentPreset: "standard" } } as never)
+      open: async () => ({
+        header: { version: 4, id: "s1", createdAt: 0, cwd: "/root/agents/luna", agentPreset: "standard" } as never,
+        read: async () => ({ events: [] as never }),
+        close: async () => undefined
+      })
     },
     modelSelection: () => undefined,
     store,
@@ -397,7 +532,7 @@ test("new target without a workspace inherits the owner session's cwd", async ()
     const fire = await driver.fire(alarm("newcwd", { mode: "new" }));
     assert.equal(fire.outcome, "ok");
     assert.ok(captured !== undefined);
-    assert.equal(captured.seed, undefined);
+    assert.equal("seed" in captured, false);
     assert.equal(captured.meta?.cwd, "/root/agents/luna");
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -421,10 +556,14 @@ test("new target stays workspace-less when the owner session has no readable cwd
   };
   const driver = new WakeDriver({
     agents,
-    // Cold owner whose persisted header carries no cwd; inspect throwing is
+    // Cold owner whose persisted header carries no cwd; a throwing open() is
     // the same shape (parentLog folds it to undefined).
     sessionPersistence: {
-      inspect: async () => ({ events: [] as never, meta: { version: 0, id: "s1" as never, createdAt: 0, agentPreset: "standard" } } as never)
+      open: async () => ({
+        header: { version: 4, id: "s1", createdAt: 0, agentPreset: "standard" } as never,
+        read: async () => ({ events: [] as never }),
+        close: async () => undefined
+      })
     },
     modelSelection: () => undefined,
     store,
@@ -451,7 +590,7 @@ test("selectionFromHeader mirrors the session's committed request config", () =>
   assert.deepEqual(selectionFromHeader(withEffort), { provider: "p", model: "m", reasoningEffort: "low" });
 });
 
-test("cold resume installs a model-selection setup that drives the request waterfall", async () => {
+test("cold resume carries agentOptions from agentDefaultModel and installs the model-switch notice listener (dsh 0.4)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
   const store = new ProactiveStore(dir);
@@ -478,6 +617,10 @@ test("cold resume installs a model-selection setup that drives the request water
     const fire = await driver.fire(alarm("c1"));
     assert.equal(fire.outcome, "ok");
     assert.equal(typeof capturedOptions.setup, "function", "cold resume must carry a setup hook");
+    // dsh 0.4: installModelSelection(agentCtx) only owns the switch-notice
+    // listener; the provider/model fallback rides AgentOptions while the
+    // session's recorded request header wins natively at request time.
+    assert.deepEqual(capturedOptions.agentOptions, { provider: "cpa", model: "medium" });
 
     // execute the real setup against a real cordis Context with the fake agent
     const agentCtx = new Context();
@@ -485,17 +628,22 @@ test("cold resume installs a model-selection setup that drives the request water
     const applied = (capturedOptions.setup as (ctx: Context, agent: Agent) => unknown)(agentCtx, wakeAgent);
     if (applied && typeof (applied as { then?: unknown }).then === "function") await applied;
 
-    // drive the two model-selection waterfalls (strict cordis event typings
-    // don't know these runtime event names; cast just for the test harness)
-    const waterfall = (agentCtx as unknown as { waterfall: (subject: unknown, name: string, ...args: unknown[]) => Promise<unknown> }).waterfall;
-    // system-prompt/assemble snapshots the session-header selection
-    const assembled = (await waterfall(agentCtx, "system-prompt/assemble", {}, {}, () => Promise.resolve({ variables: {} }))) as { variables: Record<string, unknown> };
-    assert.deepEqual(assembled.variables, { provider: "cpa", model: "gemini-3-flash" });
-    // agent/request overrides the seed route with the assembled selection
-    const request = (await waterfall(agentCtx, "agent/request", { turn: 1, step: 1 }, () => Promise.resolve({ provider: "seed", model: "seed", maxTokens: 100 }))) as { provider: string; model: string; maxTokens: number };
-    assert.equal(request.provider, "cpa");
-    assert.equal(request.model, "gemini-3-flash");
-    assert.equal(request.maxTokens, 100, "unrelated request fields must pass through untouched");
+    // Drive the pre-step waterfall: a route change against the recorded
+    // header prepends the model-switch notice; the same route changes nothing.
+    const controller = new AbortController();
+    const admitted = createUserMessage({ content: [{ type: "text", text: "wake" }], source: { kind: "user" } });
+    const events = agentCtx as unknown as { waterfall: (...args: unknown[]) => Promise<unknown> };
+    const run = (selection: { provider: string; model: string }) => events.waterfall(
+      "agent/pre-step",
+      { agent: wakeAgent, messages: [], turn: 1, step: 2, signal: controller.signal, modelSelection: selection },
+      () => Promise.resolve({ kind: "enter", messages: [admitted] })
+    ) as Promise<{ kind: string; messages: Array<{ content: Array<{ text?: string }> }> }>;
+    const same = await run({ provider: "cpa", model: "gemini-3-flash" });
+    assert.equal(same.messages.length, 1, "same route adds no model-switch notice");
+    const changed = await run({ provider: "deepseek", model: "deepseek-chat" });
+    assert.equal(changed.messages.length, 2, "a route change must prepend the model-switch notice");
+    assert.equal(changed.messages[0], admitted, "without a trailing snapshot the notice follows the admitted input");
+    assert.ok((changed.messages[1].content[0].text ?? "").startsWith("[model changed:"), "notice text expected, got: " + changed.messages[1].content[0].text);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -622,7 +770,7 @@ function makeWakeAgent(header: EpochHeader) {
     session: { id: "s1", events, requestHeader: () => header },
     followup: () => {
       events.push({ type: "turn/start", data: { turn: 1 } });
-      events.push({ type: "tool/call", data: { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive_reclaim", arguments: "{}" } });
+      events.push({ type: "tool/call", data: { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim" }) } });
       events.push({ type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
     },
     runMaintenance: async (task: () => Promise<unknown>) => { await task(); return true; },
@@ -663,7 +811,7 @@ test("silent wake collapses on the model surface after the turn settles", async 
   const cfg = resolveConfig(dir);
   cfg.silentWakeCompaction = true;
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -674,11 +822,11 @@ test("silent wake collapses on the model surface after the turn settles", async 
         step: 1,
         stream: [],
         message: createAssistantMessage({
-          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive_reclaim", arguments: JSON.stringify({ reason: "没事" }) }],
+          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim", reason: "没事" }) }],
           source: { provider: "cpa", model: "gemini-3-flash" }
         })
       }, { surfaceOp: "append" });
-      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive_reclaim", arguments: "{}" });
+      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim", reason: "没事" }) });
       session.append("tool/result", {
         turn: 1,
         step: 1,
@@ -718,12 +866,12 @@ test("silent wake collapses on the model surface after the turn settles", async 
   }
 });
 
-test("silent wake is NOT compacted when silentWakeCompaction is off", async () => {
+test("historical logs with the legacy proactive_reclaim tool call still collapse the silent wake", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
-  cfg.silentWakeCompaction = false; // gate off: the silent exchange stays on the surface
+  cfg.silentWakeCompaction = true;
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -734,11 +882,67 @@ test("silent wake is NOT compacted when silentWakeCompaction is off", async () =
         step: 1,
         stream: [],
         message: createAssistantMessage({
-          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive_reclaim", arguments: JSON.stringify({ reason: "没事" }) }],
+          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive_reclaim", arguments: JSON.stringify({ reason: "旧日志理由" }) }],
           source: { provider: "cpa", model: "gemini-3-flash" }
         })
       }, { surfaceOp: "append" });
-      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive_reclaim", arguments: "{}" });
+      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive_reclaim", arguments: JSON.stringify({ reason: "旧日志理由" }) });
+      session.append("tool/result", {
+        turn: 1,
+        step: 1,
+        message: createToolResultMessage({ callId: ToolCallId("c1"), content: [{ type: "text", text: JSON.stringify({ accepted: true, silent: true }) }], isError: false })
+      }, { surfaceOp: "append" });
+      session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
+    },
+    runMaintenance: async (task: () => Promise<unknown>) => { await task(); return true; },
+    whenIdle: async () => undefined
+  } as unknown as Agent;
+  const agents: AgentsFacade = {
+    get: () => agent,
+    resume: async () => { throw new Error("unused"); },
+    create: async () => { throw new Error("unused"); }
+  };
+  const driver = new WakeDriver({ agents, modelSelection: () => ({ provider: "cpa", model: "x" }), store, config: cfg, log: () => undefined });
+  try {
+    const fire = await driver.fire(alarm("legacy1"));
+    assert.equal(fire.outcome, "ok");
+    if (fire.outcome === "ok") {
+      assert.equal(fire.analysis.decision, "no_reply");
+      assert.equal(fire.analysis.noReplyReason, "旧日志理由");
+    }
+    const texts = session.surface.nodes
+      .map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as never))
+      .filter((message) => message !== null)
+      .map((m) => (m.content[0] as { text?: string }).text ?? "");
+    const tombstone = texts.find((t) => t.startsWith("[dsh-proactive silent wake legacy1 "));
+    assert.ok(tombstone !== undefined, "legacy proactive_reclaim must still collapse the wake");
+    assert.ok(tombstone.includes("silence: 旧日志理由"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("silent wake is NOT compacted when silentWakeCompaction is off", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
+  const cfg = resolveConfig(dir);
+  cfg.silentWakeCompaction = false; // gate off: the silent exchange stays on the surface
+  const store = new ProactiveStore(dir);
+  const session = createFakeSession("s1");
+  const agent = {
+    session,
+    followup: (message: unknown) => {
+      session.append("turn/start", { turn: 1 });
+      session.append("user/message", message as never, { surfaceOp: "append" });
+      session.append("assistant/message", {
+        turn: 1,
+        step: 1,
+        stream: [],
+        message: createAssistantMessage({
+          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim", reason: "没事" }) }],
+          source: { provider: "cpa", model: "gemini-3-flash" }
+        })
+      }, { surfaceOp: "append" });
+      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim", reason: "没事" }) });
       session.append("tool/result", {
         turn: 1,
         step: 1,
@@ -778,7 +982,7 @@ test("a host 'no_reply' silence keeps the work in context (NOT compacted, even w
   const cfg = resolveConfig(dir);
   cfg.silentWakeCompaction = true;
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -837,7 +1041,7 @@ test("an implicit silence (no tool, no text) is NOT compacted — reclaim needs 
   const cfg = resolveConfig(dir);
   cfg.silentWakeCompaction = true;
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -873,7 +1077,7 @@ test("visible-reply wakes are never compacted", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -921,7 +1125,7 @@ test("raced user turn cannot make a visible wake reply compactable (P1 regressio
   const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-wake-"));
   const cfg = resolveConfig(dir);
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -976,7 +1180,7 @@ test("raced user turn with text does not block compaction of a SILENT wake", asy
   const cfg = resolveConfig(dir);
   cfg.silentWakeCompaction = true;
   const store = new ProactiveStore(dir);
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   const agent = {
     session,
     followup: (message: unknown) => {
@@ -991,11 +1195,11 @@ test("raced user turn with text does not block compaction of a SILENT wake", asy
         step: 1,
         stream: [],
         message: createAssistantMessage({
-          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive_reclaim", arguments: JSON.stringify({ reason: "没事" }) }],
+          content: [{ type: "tool-call", id: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim", reason: "没事" }) }],
           source: { provider: "cpa", model: "gemini-3-flash" }
         })
       }, { surfaceOp: "append" });
-      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive_reclaim", arguments: "{}" });
+      session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId("c1"), name: "proactive", arguments: JSON.stringify({ op: "reclaim", reason: "没事" }) });
       session.append("tool/result", {
         turn: 1,
         step: 1,

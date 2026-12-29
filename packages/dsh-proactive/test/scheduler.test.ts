@@ -66,6 +66,7 @@ interface Outcome {
   skipReason?: string;
   deferUntilMs?: number;
   error?: string;
+  permanent?: boolean;
   analysis?: { decision: RunDecision; budgetDelta: number; note?: string; reasoningSummary?: string; replySummary?: string };
 }
 
@@ -260,17 +261,22 @@ test("busy defers and advances after maxRetriesPerFire", async (tctx) => {
 test("failed once alarm terminates after maxRetriesPerFire", async (tctx) => {
   const h = await harness({ maxRetriesPerFire: 2 });
   tctx.after(async () => { h.scheduler.stop(); rmSyncSafe(h.dir); });
-  h.outcomes.push({ outcome: "failed" }, { outcome: "failed" });
+  h.outcomes.push({ outcome: "failed", error: "first boom" }, { outcome: "failed", error: "second boom" });
   h.store.addAlarm(alarm("f1"));
   h.scheduler.start();
   await h.flush(() => h.fired.length >= 1 && h.store.getAlarm("f1")?.status === "scheduled" && Date.parse(h.store.getAlarm("f1")!.nextDueAt) > BASE_NOW);
   assert.equal(h.fired.length, 1);
   assert.equal(h.store.getAlarm("f1")?.status, "scheduled");
+  // The failure echo is persisted while the alarm is still retrying.
+  assert.equal(h.store.getAlarm("f1")?.lastError, "first boom");
+  assert.equal(h.store.getAlarm("f1")?.lastErrorAt, new Date(BASE_NOW).toISOString());
   h.clock.t += 31_000;
   h.scheduler.requestDrive();
   await h.flush(() => h.store.getAlarm("f1")?.status === "failed");
   assert.equal(h.fired.length, 2);
   assert.equal(h.store.getAlarm("f1")?.status, "failed");
+  assert.equal(h.store.getAlarm("f1")?.lastError, "second boom");
+  assert.equal(h.store.getAlarm("f1")?.lastErrorAt, new Date(BASE_NOW + 31_000).toISOString());
 });
 
 test("failed wake records the driver's error text in the run note (not as reasoningSummary)", async (tctx) => {
@@ -292,7 +298,7 @@ test("failed wake records the driver's error text in the run note (not as reason
 test("failed repeating alarm advances to next occurrence after maxRetriesPerFire", async (tctx) => {
   const h = await harness({ maxRetriesPerFire: 2 });
   tctx.after(async () => { h.scheduler.stop(); rmSyncSafe(h.dir); });
-  h.outcomes.push({ outcome: "failed" }, { outcome: "failed" });
+  h.outcomes.push({ outcome: "failed", error: "still broken" }, { outcome: "failed", error: "still broken" });
   const anchor = BASE_NOW - 7200_000;
   h.store.addAlarm(everyAlarm("fr1", 3600, new Date(anchor).toISOString(), undefined, { nextDueAt: new Date(BASE_NOW - 1).toISOString() }));
   h.scheduler.start();
@@ -305,6 +311,74 @@ test("failed repeating alarm advances to next occurrence after maxRetriesPerFire
   assert.equal(h.fired.length, 2);
   assert.equal(h.store.getAlarm("fr1")?.status, "scheduled");
   assert.equal(Date.parse(h.store.getAlarm("fr1")!.nextDueAt), BASE_NOW + 31_000 + 3600_000);
+  // Advancing keeps the failure echo so the panel/list surfaces why it failed.
+  assert.equal(h.store.getAlarm("fr1")?.lastError, "still broken");
+  assert.equal(h.store.getAlarm("fr1")?.lastErrorAt, new Date(BASE_NOW + 31_000).toISOString());
+});
+
+test("a transient failure echo is cleared by a later successful retry", async (tctx) => {
+  const h = await harness({ maxRetriesPerFire: 3 });
+  tctx.after(async () => { h.scheduler.stop(); rmSyncSafe(h.dir); });
+  h.outcomes.push(
+    { outcome: "failed", error: "transient wake failure" },
+    { outcome: "ok", analysis: { decision: "no_reply", budgetDelta: 0 } }
+  );
+  h.store.addAlarm(alarm("echo1", { nextDueAt: new Date(BASE_NOW).toISOString() }));
+  h.scheduler.start();
+  await h.flush(() => h.fired.length >= 1 && h.store.getAlarm("echo1")?.status === "scheduled" && Date.parse(h.store.getAlarm("echo1")!.nextDueAt) > BASE_NOW);
+  const failed = h.store.getAlarm("echo1")!;
+  assert.equal(failed.status, "scheduled");
+  assert.equal(failed.lastError, "transient wake failure");
+  assert.equal(failed.lastErrorAt, new Date(BASE_NOW).toISOString());
+  // Durable before the retry: a restart mid-retry still explains the failure.
+  const reloaded = await ProactiveStore.load(h.dir);
+  assert.equal(reloaded.store.getAlarm("echo1")?.lastError, "transient wake failure");
+  // past the 30s retry window: success clears the echo and completes the once alarm
+  h.clock.t += 31_000;
+  h.scheduler.requestDrive();
+  await h.flush(() => h.store.getAlarm("echo1")?.status === "completed");
+  const cleared = h.store.getAlarm("echo1")!;
+  assert.equal(cleared.status, "completed");
+  assert.equal("lastError" in cleared, false);
+  assert.equal("lastErrorAt" in cleared, false);
+});
+
+test("permanent wake failures terminate once and repeating alarms immediately without retry spin", async (tctx) => {
+  // once alarm: one attempt -> failed, never rescheduled
+  const once = await harness({ maxRetriesPerFire: 4 });
+  tctx.after(async () => { once.scheduler.stop(); rmSyncSafe(once.dir); });
+  once.outcomes.push({ outcome: "failed", error: "fork unavailable: parent session could not be read", permanent: true });
+  once.store.addAlarm(alarm("perm-once", { nextDueAt: new Date(BASE_NOW).toISOString() }));
+  once.scheduler.start();
+  await once.flush(() => once.store.getAlarm("perm-once")?.status === "failed");
+  const onceAlarm = once.store.getAlarm("perm-once")!;
+  assert.equal(onceAlarm.status, "failed");
+  assert.equal(onceAlarm.lastError, "fork unavailable: parent session could not be read");
+  assert.equal(onceAlarm.lastErrorAt, new Date(BASE_NOW).toISOString());
+  assert.equal(once.fired.length, 1, "permanent failures never retry");
+  // A later drive finds nothing scheduled: no retry spin.
+  once.clock.t += 31_000;
+  once.scheduler.requestDrive();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(once.fired.length, 1);
+  const runs = readFileSync(join(once.dir, "runs.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(runs.filter((run) => run["decision"] === "failed").length, 1, "one failed run record, no retry records");
+
+  // repeating alarm: terminates as failed too (no advance, no retry)
+  const rep = await harness({ maxRetriesPerFire: 4 });
+  tctx.after(async () => { rep.scheduler.stop(); rmSyncSafe(rep.dir); });
+  rep.outcomes.push({ outcome: "failed", error: "parent session has no completed turn", permanent: true });
+  rep.store.addAlarm(everyAlarm("perm-every", 3600, "2026-09-01T08:00:00.000Z", undefined, { nextDueAt: new Date(BASE_NOW).toISOString() }));
+  rep.scheduler.start();
+  await rep.flush(() => rep.store.getAlarm("perm-every")?.status === "failed");
+  const repAlarm = rep.store.getAlarm("perm-every")!;
+  assert.equal(repAlarm.status, "failed");
+  assert.equal(repAlarm.lastError, "parent session has no completed turn");
+  assert.equal(rep.fired.length, 1, "a permanent repeating failure terminates instead of retrying");
+  rep.clock.t += 31_000;
+  rep.scheduler.requestDrive();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(rep.fired.length, 1);
 });
 
 test("every alarm drifts based on actual wake time with jitter", async (tctx) => {
@@ -606,4 +680,362 @@ test("driver.fire skipped skipReason threads through the scheduler runWake seam 
   assert.match(runs, /"decision":"skipped"/);
   assert.match(runs, /"note":"workspace ws-a has no eligible session to wake/);
   assert.ok(!runs.includes("no eligible target session"), "the fallback string must not appear — skipReason threaded verbatim");
+});
+
+/* ---------------------------------- missed-wake (final-review blocker) ---- */
+
+interface SchedulerInternals {
+  timer: ReturnType<typeof setTimeout> | null;
+  drivePending: boolean;
+  driveRunning: boolean;
+  claimBackoffUntil: Map<string, number>;
+}
+
+test("missed-wake regression: a requestDrive during a running pass is not dropped — the alarm that came due while A ran still fires", async (tctx) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-sched-race-"));
+  const config = resolveConfig(dir);
+  config.bootOverduePolicy = "fire";
+  const store = new ProactiveStore(dir);
+  const clock = { t: 100000 };
+  const calls: Array<{ id: string; at: number }> = [];
+  let scheduler!: ProactiveScheduler;
+  scheduler = new ProactiveScheduler({
+    store,
+    config,
+    now: () => clock.t,
+    runWake: async (alarm) => {
+      calls.push({ id: alarm.id, at: clock.t });
+      if (alarm.id === "A") {
+        // A runs for 2 seconds — past B's due instant (101000) — and pings the
+        // loop mid-pass, then fails permanently (the exact review counterexample).
+        clock.t += 2000;
+        scheduler.requestDrive();
+        return { outcome: "failed" as const, error: "permanent", permanent: true };
+      }
+      return { outcome: "ok" as const, analysis: { decision: "no_reply" as const, budgetDelta: 0 } };
+    },
+    log: () => undefined
+  });
+  tctx.after(async () => { scheduler.stop(); await rmSyncSafe(dir); });
+  store.addAlarm(alarm("A", { nextDueAt: new Date(100000).toISOString() }));
+  store.addAlarm(alarm("B", { nextDueAt: new Date(101000).toISOString() }));
+  scheduler.start();
+  for (let i = 0; i < 100 && store.getAlarm("B")?.status !== "completed"; i++) await new Promise((r) => setTimeout(r, 10));
+  // Let the chain and its pending-flag bookkeeping settle.
+  await new Promise((r) => setTimeout(r, 60));
+  const internals = scheduler as unknown as SchedulerInternals;
+  assert.deepEqual(calls, [{ id: "A", at: 100000 }, { id: "B", at: 102000 }], "B must wake at the advanced clock instant");
+  assert.equal(store.getAlarm("A")?.status, "failed");
+  assert.equal(store.getAlarm("A")?.lastError, "permanent");
+  assert.equal(store.getAlarm("B")?.status, "completed");
+  assert.equal(internals.timer, null, "no stray timer may remain after the loop drained");
+  assert.equal(internals.drivePending, false, "no pending pass may be left behind");
+  assert.equal(internals.driveRunning, false);
+  // No busy spin: nothing more wakes or re-arms once the table is drained.
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(calls.length, 2);
+  assert.equal(internals.timer, null);
+  const persisted = await ProactiveStore.load(dir);
+  assert.equal(persisted.store.getAlarm("A")?.status, "failed");
+  assert.equal(persisted.store.getAlarm("B")?.status, "completed");
+});
+
+test("missed-wake regression: arm()'s 0ms re-drive catches B even when the running wake never calls requestDrive", async (tctx) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-sched-race-arm-"));
+  const config = resolveConfig(dir);
+  config.bootOverduePolicy = "fire";
+  const store = new ProactiveStore(dir);
+  const clock = { t: 100000 };
+  const calls: Array<{ id: string; at: number }> = [];
+  const scheduler = new ProactiveScheduler({
+    store,
+    config,
+    now: () => clock.t,
+    runWake: async (alarm) => {
+      calls.push({ id: alarm.id, at: clock.t });
+      if (alarm.id === "A") {
+        // Only the clock advances; the scheduler itself must notice B is due.
+        clock.t += 2000;
+        return { outcome: "failed" as const, error: "permanent", permanent: true };
+      }
+      return { outcome: "ok" as const, analysis: { decision: "no_reply" as const, budgetDelta: 0 } };
+    },
+    log: () => undefined
+  });
+  tctx.after(async () => { scheduler.stop(); await rmSyncSafe(dir); });
+  store.addAlarm(alarm("A", { nextDueAt: new Date(100000).toISOString() }));
+  store.addAlarm(alarm("B", { nextDueAt: new Date(101000).toISOString() }));
+  scheduler.start();
+  for (let i = 0; i < 100 && store.getAlarm("B")?.status !== "completed"; i++) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 60));
+  const internals = scheduler as unknown as SchedulerInternals;
+  assert.deepEqual(calls, [{ id: "A", at: 100000 }, { id: "B", at: 102000 }], "arm()'s 0ms re-drive must pick up the overdue B");
+  assert.equal(store.getAlarm("A")?.status, "failed");
+  assert.equal(store.getAlarm("B")?.status, "completed");
+  assert.equal(internals.timer, null, "the 0ms timer must not linger after B settled");
+  assert.equal(internals.drivePending, false);
+  assert.equal(internals.driveRunning, false);
+  // No busy wait: the 0ms re-drive runs once and the drained table arms nothing.
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(calls.length, 2);
+  assert.equal(internals.timer, null);
+});
+
+test("claim regression: an alarm removed before its atomic claim is skipped without waking", async (tctx) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-sched-claim-cancel-"));
+  const config = resolveConfig(dir);
+  config.bootOverduePolicy = "fire";
+  const store = new ProactiveStore(dir);
+  const clock = { t: 100000 };
+  const woken: string[] = [];
+  const scheduler = new ProactiveScheduler({
+    store,
+    config,
+    now: () => clock.t,
+    runWake: async (a) => {
+      woken.push(a.id);
+      return { outcome: "ok" as const, analysis: { decision: "no_reply" as const, budgetDelta: 0 } };
+    },
+    log: () => undefined
+  });
+  tctx.after(async () => { scheduler.stop(); await rmSyncSafe(dir); });
+  store.addAlarm(alarm("A", { nextDueAt: new Date(100000).toISOString() }));
+  await store.flush();
+
+  // Hold the exclusive commit lock with a hanging cancel of A.
+  const realPersist = store.persist.bind(store);
+  let release: (() => void) | undefined;
+  let persistCalls = 0;
+  store.persist = () => {
+    persistCalls += 1;
+    if (persistCalls === 1) {
+      return new Promise<void>((resolve) => { release = resolve; });
+    }
+    return realPersist();
+  };
+  const cancel = store.commitRemoveAlarms(["A"]);
+  for (let i = 0; i < 100 && release === undefined; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(release !== undefined, "the cancel transaction must reach persist()");
+
+  // The scheduler starts while the lock is held: its due scan reads the
+  // committed table (A still scheduled and due), then its claim transaction
+  // queues behind the cancel.
+  scheduler.start();
+  await new Promise((r) => setTimeout(r, 20));
+  release!();
+  await cancel;
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.deepEqual(woken, [], "a concurrently cancelled alarm must never reach runWake");
+  assert.equal(store.getAlarm("A"), undefined);
+  assert.equal(store.listAlarms().length, 0);
+  assert.equal(persistCalls, 1, "the rejected claim must not issue its own persist");
+  const internals = scheduler as unknown as SchedulerInternals;
+  assert.equal(internals.timer, null);
+  assert.equal(internals.drivePending, false);
+});
+
+test("claim regression: an alarm rescheduled to the future before its claim is skipped and left untouched", async (tctx) => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-sched-claim-move-"));
+  const config = resolveConfig(dir);
+  config.bootOverduePolicy = "fire";
+  const store = new ProactiveStore(dir);
+  const clock = { t: 100000 };
+  const woken: string[] = [];
+  const scheduler = new ProactiveScheduler({
+    store,
+    config,
+    now: () => clock.t,
+    runWake: async (a) => {
+      woken.push(a.id);
+      return { outcome: "ok" as const, analysis: { decision: "no_reply" as const, budgetDelta: 0 } };
+    },
+    log: () => undefined
+  });
+  tctx.after(async () => { scheduler.stop(); await rmSyncSafe(dir); });
+  const target = alarm("A", { nextDueAt: new Date(100000).toISOString() });
+  store.addAlarm(target);
+  await store.flush();
+
+  // Hold the lock with a transaction that pushes A's due instant into the future.
+  const rescheduled: Alarm = { ...target, nextDueAt: new Date(200000).toISOString(), updatedAt: new Date(100000).toISOString() };
+  const realPersist = store.persist.bind(store);
+  let release: (() => void) | undefined;
+  let persistCalls = 0;
+  store.persist = () => {
+    persistCalls += 1;
+    if (persistCalls === 1) {
+      return new Promise<void>((resolve) => { release = resolve; });
+    }
+    return realPersist();
+  };
+  const move = store.commitReplaceAlarm(rescheduled);
+  for (let i = 0; i < 100 && release === undefined; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(release !== undefined, "the reschedule transaction must reach persist()");
+
+  scheduler.start();
+  await new Promise((r) => setTimeout(r, 20));
+  release!();
+  await move;
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.deepEqual(woken, [], "an alarm rescheduled past its scan is stale and must not wake");
+  const row = store.getAlarm("A")!;
+  assert.equal(row.status, "scheduled", "the claim must not overwrite the rescheduled record");
+  assert.equal(row.nextDueAt, rescheduled.nextDueAt);
+  assert.equal(row.updatedAt, rescheduled.updatedAt);
+  assert.equal(row.runCount, 0);
+  assert.equal(persistCalls, 1, "the rejected claim writes nothing (no extra persist)");
+  const internals = scheduler as unknown as SchedulerInternals;
+  assert.notEqual(internals.timer, null, "the rescheduled future occurrence stays armed");
+  assert.equal(internals.drivePending, false);
+});
+
+/* ------------------------- claim IO-failure backoff (revision 11) -------- */
+
+test("claim IO backoff: continuous ENOSPC on one due alarm backs off on a 30s timer instead of spinning, never blocks other alarms, and heals after recovery", async () => {
+  // Cross-family final review revision 11 blocker: a claim-persist IO error
+  // used to be indistinguishable from a stale claim, so the still-due
+  // scheduled row was re-armed at 0ms forever (8 writes / 8 errors within
+  // 100ms at a fixed clock). The claim IO failure must back THAT alarm off in
+  // memory (BUSY_RETRY_MS), keep other alarms working, and after recovery +
+  // crossing the backoff floor wake the alarm exactly once.
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-sched-enospc-"));
+  const config = resolveConfig(dir);
+  config.bootOverduePolicy = "fire";
+  const store = new ProactiveStore(dir);
+  const clock = { t: 100000 };
+  const woken: string[] = [];
+  const logs: string[] = [];
+  const scheduler = new ProactiveScheduler({
+    store,
+    config,
+    now: () => clock.t,
+    runWake: async (a) => {
+      woken.push(a.id);
+      return { outcome: "ok" as const, analysis: { decision: "no_reply" as const, budgetDelta: 0 } };
+    },
+    log: (level, message) => logs.push(level + ":" + message)
+  });
+  const realPersist = store.persist.bind(store);
+  let persistCalls = 0;
+  let diskFailed = true;
+  store.persist = async () => {
+    persistCalls += 1;
+    if (diskFailed) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return realPersist();
+  };
+  const internals = scheduler as unknown as SchedulerInternals;
+  try {
+    // Start the scheduler and let its idle first pass settle (now=100000).
+    scheduler.start();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(woken.length, 0);
+
+    // Inject a due once alarm while the disk is failing.
+    store.addAlarm(alarm("A", { nextDueAt: new Date(100000).toISOString() }));
+    scheduler.requestDrive();
+    // Fixed clock: give the 0ms spin all the real time it needs to show up.
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(persistCalls, 1, "a failing claim must be attempted exactly once in 100ms, not spun");
+    assert.equal(woken.length, 0, "no wake may run when the in-flight claim did not persist");
+    assert.equal(store.getAlarm("A")?.status, "scheduled", "the record stays scheduled, not overwritten");
+    assert.equal(store.getAlarm("A")?.lastError, undefined, "an IO-failed claim writes nothing to the record");
+    assert.equal(logs.filter((line) => line.includes("could not be claimed for wake")).length, 1, "exactly one claim error log");
+    assert.ok(logs.some((line) => line.startsWith("error:") && line.includes("ENOSPC")));
+    assert.equal(internals.claimBackoffUntil.get("A"), 130000, "backoff floor = now + 30s (in-memory only)");
+    assert.equal(internals.drivePending, false);
+    assert.equal(internals.driveRunning, false);
+    assert.notEqual(internals.timer, null, "a retry timer must be armed");
+    assert.equal((internals.timer as unknown as { _idleTimeout: number })._idleTimeout, 30_000, "the retry timer must be a 30s backoff, never 0/1ms");
+
+    // Inside the backoff window an explicit requestDrive() must not retry.
+    scheduler.requestDrive();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(persistCalls, 1, "no retry while inside the backoff window");
+    assert.equal(woken.length, 0);
+    assert.equal(logs.filter((line) => line.includes("could not be claimed for wake")).length, 1);
+    assert.equal(internals.claimBackoffUntil.get("A"), 130000);
+
+    // Disk recovers; an independent due alarm B must commit and wake normally
+    // while A stays backed off (no head-of-line blocking).
+    diskFailed = false;
+    store.addAlarm(alarm("B", { nextDueAt: new Date(100000).toISOString() }));
+    scheduler.requestDrive();
+    for (let i = 0; i < 100 && store.getAlarm("B")?.status !== "completed"; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(woken, ["B"], "the healthy alarm B wakes while A is backing off");
+    assert.equal(store.getAlarm("B")?.status, "completed");
+    assert.equal(store.getAlarm("A")?.status, "scheduled", "A is still backed off and untouched");
+    assert.equal(internals.claimBackoffUntil.get("A"), 130000, "A's backoff floor is preserved");
+
+    // Advance the clock past the backoff floor: A is claimed and wakes exactly once.
+    clock.t += 31_000; // now = 131000 > 130000
+    scheduler.requestDrive();
+    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(woken, ["B", "A"], "after recovery A wakes exactly once");
+    assert.equal(store.getAlarm("A")?.status, "completed");
+    assert.equal(internals.claimBackoffUntil.has("A"), false, "the backoff entry is cleared once the alarm is claimed");
+    assert.equal(internals.timer, null, "nothing remains scheduled, so no timer lingers");
+    assert.equal(internals.drivePending, false);
+    // No busy spin after recovery either.
+    const callsAfterHeal = persistCalls;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(woken.length, 2);
+    assert.equal(persistCalls, callsAfterHeal);
+  } finally {
+    scheduler.stop();
+    store.persist = realPersist;
+    await rmSyncSafe(dir);
+  }
+});
+
+test("claim IO backoff entry is cleared when the backed-off alarm disappears from the scheduled set", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-sched-enospc-clean-"));
+  const config = resolveConfig(dir);
+  config.bootOverduePolicy = "fire";
+  const store = new ProactiveStore(dir);
+  const clock = { t: 100000 };
+  const woken: string[] = [];
+  const scheduler = new ProactiveScheduler({
+    store,
+    config,
+    now: () => clock.t,
+    runWake: async (a) => {
+      woken.push(a.id);
+      return { outcome: "ok" as const, analysis: { decision: "no_reply" as const, budgetDelta: 0 } };
+    },
+    log: () => undefined
+  });
+  const realPersist = store.persist.bind(store);
+  let persistCalls = 0;
+  store.persist = async () => {
+    persistCalls += 1;
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  };
+  const internals = scheduler as unknown as SchedulerInternals;
+  try {
+    scheduler.start();
+    await new Promise((r) => setTimeout(r, 30));
+    store.addAlarm(alarm("A", { nextDueAt: new Date(100000).toISOString() }));
+    scheduler.requestDrive();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(internals.claimBackoffUntil.get("A"), 130000, "backoff armed after the failed claim");
+    assert.notEqual(internals.timer, null, "30s retry timer armed");
+    assert.equal(persistCalls, 1);
+
+    // The backed-off alarm is removed out-of-band (cancelled by the user).
+    assert.equal(store.removeAlarm("A")?.id, "A");
+    scheduler.requestDrive();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(woken, [], "the removed alarm never wakes");
+    assert.equal(internals.claimBackoffUntil.has("A"), false, "arm() drops backoff entries for vanished/cancelled alarms");
+    assert.equal(internals.timer, null, "no retry timer for a vanished alarm");
+    assert.equal(persistCalls, 1, "no further write was attempted for the vanished alarm");
+    assert.equal(internals.drivePending, false);
+  } finally {
+    scheduler.stop();
+    store.persist = realPersist;
+    await rmSyncSafe(dir);
+  }
 });

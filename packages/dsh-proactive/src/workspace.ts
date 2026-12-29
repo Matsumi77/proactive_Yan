@@ -37,16 +37,20 @@
  *  their own) and stay excluded unconditionally.
  */
 
+import { stat } from "node:fs/promises";
 import { isRecord, isValidWorkspaceId, type CreatedSessionKind, type ToolError } from "./domain.js";
 
 /** Narrow read of one workspace registry record (dsh-workspace Workspace). */
 export interface WorkspaceLike {
   readonly id: string;
-  readonly path: string;
+  /**
+   * dsh 0.4: the workspace no longer carries a `path` (nor `status()`); its
+   * directory lives on the registry's environments, keyed by this id.
+   */
+  readonly defaultEnvironmentId: string;
   readonly title: string;
   /** Header-validated session account in manual order (activity never reorders). */
   readonly sessionIds: readonly string[];
-  status?(): Promise<"ok" | "missing-dir">;
   attachSession?(sessionId: string): Promise<void>;
 }
 
@@ -56,6 +60,11 @@ export interface WorkspaceRegistryFacade {
   /** Resolve by canonical directory path without creating; undefined when unowned. */
   resolveByPath(path: string): Promise<WorkspaceLike | undefined>;
   readonly archivedSessionIds: readonly string[];
+  /** dsh 0.4 directory lookup: mainDirectory(envId) throws on an unknown environment; unavailable() reports missing resources. */
+  environments?: {
+    mainDirectory(environmentId: string): string;
+    unavailable?(resources: readonly { kind: "dir"; path: string }[]): Promise<readonly unknown[]>;
+  };
 }
 
 /** Narrow read of one live session from ctx.sessions. */
@@ -145,16 +154,32 @@ export function coldSessionHeaders(rows: readonly SessionPersistenceListRow[]): 
   return rows.map((row) => row.header);
 }
 
-/** The persisted projection cache row (ctx.sessionProjectionCache.cachedSnapshot). */
+/**
+ * The persisted projection cache read (dsh 0.4 ctx.sessionProjectionCache:
+ * `cachedSnapshot` was replaced by `checkpointRowsForHeader` returning the
+ * stored state rows keyed by projection, each `{ ver, seq, val }`).
+ */
 export interface ProjectionCacheLike {
-  /**
-   * The persisted cache read, at host parity with the session controller's
-   * cold listing (projectionsFor: `cachedSnapshot(header)` with no key
-   * filter). The runtime's second parameter is a projection-key whitelist:
-   * passing the legacy numeric inherited-event count there selects an empty
-   * key set and the row always reads as undefined — never fold it back in.
-   */
-  cachedSnapshot(meta: SessionHeaderLike): { values?: { sessionListMetadata?: { blank: boolean; lastPromptAt: number | null } } } | undefined;
+  checkpointRowsForHeader(header: SessionHeaderLike, options?: { acceptLowerFormatVersion?: boolean }): Readonly<Record<string, { ver: number; seq: number; val: unknown }>> | undefined;
+}
+
+/**
+ * The sidebar's cold-list metadata row (sessionListMetadata) read through the
+ * projection cache. Seeded (fork) headers carry no cache row; a missing or
+ * unreadable row stays undefined so the caller treats the session as
+ * conservatively visible.
+ */
+export function listMetadataFromCache(cache: ProjectionCacheLike | undefined, header: SessionHeaderLike): { blank: boolean; lastPromptAt: number | null } | undefined {
+  if (header.isSeeded === true || cache === undefined) return undefined;
+  let rows: Readonly<Record<string, { ver: number; seq: number; val: unknown }>> | undefined;
+  try {
+    rows = cache.checkpointRowsForHeader(header, { acceptLowerFormatVersion: true });
+  } catch {
+    return undefined;
+  }
+  const val = rows?.["sessionListMetadata"]?.val;
+  if (!isRecord(val)) return undefined;
+  return { blank: val["blank"] === true, lastPromptAt: typeof val["lastPromptAt"] === "number" ? val["lastPromptAt"] : null };
 }
 
 /** Inputs the create-side resolver needs from the host. */
@@ -383,9 +408,7 @@ export async function resolveWorkspaceWakeTarget(deps: WorkspaceWakeDeps, worksp
     // The sidebar fold's cold read (projectionsFor): seeded (fork) headers
     // carry no cache row on the current host; a missing row stays
     // conservatively visible.
-    const metadata = header.isSeeded === true
-      ? undefined
-      : deps.projectionCache?.cachedSnapshot(header)?.values?.sessionListMetadata;
+    const metadata = listMetadataFromCache(deps.projectionCache, header);
     if (created !== undefined && !createdSessionEligible(created, metadata?.lastPromptAt)) continue;
     candidates.push({
       sessionId,
@@ -435,13 +458,29 @@ export function createWorkspaceWakePort(deps: WorkspaceWakeDeps): WorkspaceWakeP
     async cwdOf(workspaceId) {
       const workspace = await requireWorkspace(deps, workspaceId);
       if ("error" in workspace) return workspace;
-      if (typeof workspace.status === "function") {
-        const status = await workspace.status();
-        if (status === "missing-dir") {
-          return { error: "workspace directory is missing: " + workspace.path + " (restore the directory or edit this alarm)" };
-        }
+      const envs = deps.registry.environments;
+      if (envs === undefined || typeof envs.mainDirectory !== "function") {
+        return { error: "workspace " + workspaceId + " exposes no environment directory (registry contract drift)" };
       }
-      return workspace.path;
+      let dir: string;
+      try {
+        dir = envs.mainDirectory(workspace.defaultEnvironmentId);
+      } catch (e) {
+        return { error: "workspace " + workspaceId + " directory is unavailable: " + (e instanceof Error ? e.message : String(e)) };
+      }
+      try {
+        if (typeof envs.unavailable === "function") {
+          const bad = await envs.unavailable([{ kind: "dir", path: dir }]);
+          if (bad.length > 0) return { error: "workspace directory is missing: " + dir + " (restore the directory or edit this alarm)" };
+        } else {
+          const st = await stat(dir);
+          if (!st.isDirectory()) return { error: "workspace directory is missing: " + dir + " (restore the directory or edit this alarm)" };
+        }
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return { error: "workspace directory is missing: " + dir + " (restore the directory or edit this alarm)" };
+        /* other probe errors never block the wake */
+      }
+      return dir;
     }
   };
 }
@@ -524,9 +563,7 @@ export async function resolvePresetWakeTarget(deps: PresetWakeDeps, presetId: st
     if (header.agentPreset !== presetId) continue;
     // The sidebar fold's cold read: seeded (fork) headers carry no cache row;
     // a missing row is conservatively visible.
-    const metadata = header.isSeeded === true
-      ? undefined
-      : deps.projectionCache?.cachedSnapshot(header)?.values?.sessionListMetadata;
+    const metadata = listMetadataFromCache(deps.projectionCache, header);
     const created = deps.createdSessionKind?.(header.id);
     if (created !== undefined && !createdSessionEligible(created, metadata?.lastPromptAt)) continue;
     candidates.push({

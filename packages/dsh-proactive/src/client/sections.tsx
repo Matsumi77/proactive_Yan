@@ -14,8 +14,8 @@
  */
 
 import { Fragment, useEffect, useMemo, useState, type ReactElement } from "react";
-import { createArgsFromForm, type PanelCreateForm } from "../panel/contract.js";
-import { DEFAULT_WAKE_PROMPT, isValidSessionId, MAX_PROMPT_LENGTH } from "../domain.js";
+import { createArgsFromForm, SPREAD_FORM_DEFAULTS, type PanelCreateForm } from "../panel/contract.js";
+import { DEFAULT_WAKE_PROMPT, isValidSessionId, MAX_NOTE_LENGTH, MAX_PROMPT_LENGTH, MAX_SPREAD_COUNT, MAX_SPREAD_GAP_SECONDS, MAX_SPREAD_WINDOW_SECONDS } from "../domain.js";
 import type { ProactivePanelCopy } from "./locales.js";
 import type { PresetInfo, WorkspaceInfo } from "./host-api.js";
 
@@ -55,6 +55,14 @@ export interface AlarmRow {
   scheduleFile?: string;
   /** "file" rows: how many child alarms it currently owns. */
   declaredEntries?: number;
+  /** Optional one-line memo; shown as the headline when present. */
+  note?: string;
+  /** Shared batch id of one spread create call. */
+  batchId?: string;
+  /** Last wake failure echo (present only when the alarm carries one). */
+  lastError?: string;
+  /** ISO instant of the last wake failure echo. */
+  lastErrorAt?: string;
 }
 
 export function stateLabel(copy: ProactivePanelCopy, state: string): string {
@@ -82,6 +90,7 @@ export function typeLabel(copy: ProactivePanelCopy, type: string): string {
     case "every": return copy.typeEvery;
     case "cron": return copy.typeCron;
     case "file": return copy.typeFile;
+    case "spread": return copy.typeSpread;
     default: return type;
   }
 }
@@ -173,6 +182,95 @@ export function defaultPromptOf(snapshot: { config: { defaultPrompt?: string } }
   return typeof value === "string" && value.trim() !== "" ? value : DEFAULT_WAKE_PROMPT;
 }
 
+/**
+ * One-line preview of a prompt: whitespace collapsed to single spaces, trimmed
+ * and truncated by code points (array-safe for emoji) with a trailing ellipsis
+ * when longer than `max` (default 120). Empty input yields "".
+ */
+export function promptPreview(prompt: string, max: number = 120): string {
+  const collapsed = prompt.replace(/\s+/g, " ").trim();
+  if (collapsed === "") return "";
+  const chars = Array.from(collapsed);
+  if (chars.length <= max) return collapsed;
+  return chars.slice(0, max).join("") + "…";
+}
+
+/** The table's headline for one alarm: the note when present, else the prompt preview. */
+export function alarmHeadline(alarm: { note?: string; prompt: string }): { text: string; fromNote: boolean } {
+  if (typeof alarm.note === "string" && alarm.note.length > 0) return { text: alarm.note, fromNote: true };
+  return { text: promptPreview(alarm.prompt), fromNote: false };
+}
+
+/** Compact remaining-time label for one due instant: `45s`, `2m 5s`, `1h 30m`, `2d 3h` or "due now". */
+export function countdownLabel(dueIso: string, nowMs: number, copy: Pick<ProactivePanelCopy, "countdownDue">): string {
+  const dueMs = Date.parse(dueIso);
+  if (!Number.isFinite(dueMs)) return "";
+  const delta = Math.floor((dueMs - nowMs) / 1000);
+  if (delta <= 0) return copy.countdownDue;
+  if (delta < 60) return `${delta}s`;
+  if (delta < 3600) return `${Math.floor(delta / 60)}m ${delta % 60}s`;
+  if (delta < 86400) return `${Math.floor(delta / 3600)}h ${Math.floor((delta % 3600) / 60)}m`;
+  return `${Math.floor(delta / 86400)}d ${Math.floor((delta % 86400) / 3600)}h`;
+}
+
+/**
+ * Group the visible alarm rows in order: rows without a batchId stay single
+ * rows; rows sharing a batchId gather into one batch group at the batchId's
+ * first occurrence (relative order preserved inside the group).
+ */
+export function groupVisibleRows(alarms: readonly AlarmRow[]): Array<{ kind: "single"; alarm: AlarmRow } | { kind: "batch"; batchId: string; rows: AlarmRow[] }> {
+  const groups: Array<{ kind: "single"; alarm: AlarmRow } | { kind: "batch"; batchId: string; rows: AlarmRow[] }> = [];
+  const batchGroups = new Map<string, { kind: "batch"; batchId: string; rows: AlarmRow[] }>();
+  for (const alarm of alarms) {
+    const batchId = alarm.batchId ?? "";
+    if (batchId === "") {
+      groups.push({ kind: "single", alarm });
+      continue;
+    }
+    let group = batchGroups.get(batchId);
+    if (group === undefined) {
+      group = { kind: "batch", batchId, rows: [] };
+      batchGroups.set(batchId, group);
+      groups.push(group);
+    }
+    group.rows.push(alarm);
+  }
+  return groups;
+}
+
+/**
+ * How many alarms of one batch `cancel_batch` would clear — matches the host's
+ * `isBatchCancelable`: only scheduled / overdue (a due scheduled row) / paused
+ * / failed non-file rows. `in-flight`, completed, cancelled and file handles
+ * are never batch-cancelled.
+ */
+export function cancellableBatchCount(alarms: readonly AlarmRow[], batchId: string): number {
+  return alarms.filter((alarm) =>
+    alarm.batchId === batchId &&
+    alarm.type !== "file" &&
+    ["scheduled", "overdue", "paused", "failed"].includes(alarm.state)
+  ).length;
+}
+
+/** How many history alarms `purge_history` would remove (completed/cancelled, non-file). */
+export function purgeableCount(alarms: readonly AlarmRow[]): number {
+  return alarms.filter((alarm) => alarm.type !== "file" && (alarm.state === "completed" || alarm.state === "cancelled")).length;
+}
+
+/** Client-side spread window validation matching the host's validateSpread rules. */
+export function validateSpreadForm(form: PanelCreateForm): { ok: true } | { ok: false; reason: "window" | "count" | "gap" } {
+  const start = form.spreadStartSeconds ?? SPREAD_FORM_DEFAULTS.spreadStartSeconds;
+  const end = form.spreadEndSeconds ?? SPREAD_FORM_DEFAULTS.spreadEndSeconds;
+  const count = form.spreadCount ?? SPREAD_FORM_DEFAULTS.spreadCount;
+  const gap = form.spreadMinGapSeconds ?? SPREAD_FORM_DEFAULTS.spreadMinGapSeconds;
+  if (!Number.isSafeInteger(start) || start < 1 || start > MAX_SPREAD_WINDOW_SECONDS) return { ok: false, reason: "window" };
+  if (!Number.isSafeInteger(end) || end <= start || end > MAX_SPREAD_WINDOW_SECONDS) return { ok: false, reason: "window" };
+  if (!Number.isSafeInteger(count) || count < 1 || count > MAX_SPREAD_COUNT) return { ok: false, reason: "count" };
+  if (!Number.isSafeInteger(gap) || gap < 1 || gap > MAX_SPREAD_GAP_SECONDS) return { ok: false, reason: "gap" };
+  if ((count - 1) * gap > end - start) return { ok: false, reason: "gap" };
+  return { ok: true };
+}
+
 export interface AlarmTableProps {
   alarms: AlarmRow[];
   runsByAlarm: Map<string, RunRow[]>;
@@ -182,6 +280,8 @@ export interface AlarmTableProps {
   copy: ProactivePanelCopy;
   onToggle: (id: string) => void;
   onCancel: (id: string) => void;
+  /** Cancel every uncleared alarm in one spread batch (batch header button). */
+  onCancelBatch: (batchId: string) => void;
   onFire: (id: string) => void;
   onEdit: (id: string) => void;
   onCopyId: (sessionId: string) => void;
@@ -205,20 +305,33 @@ const ACTIVE_STATES: ReadonlySet<string> = new Set(["scheduled", "overdue", "in-
 function stateMatches(filter: string, state: string): boolean {
   if (filter === "") return true;
   if (filter === "active") return ACTIVE_STATES.has(state);
+  if (filter === "failed") return state === "failed";
+  if (filter === "history") return state === "completed" || state === "cancelled";
   return state === filter;
 }
 
-export function AlarmTable({ alarms, runsByAlarm, showSession, busy, copy, onToggle, onCancel, onFire, onEdit, onCopyId }: AlarmTableProps): ReactElement {
-  const [stateFilter, setStateFilter] = useState<string>("active");
+export function AlarmTable({ alarms, runsByAlarm, showSession, busy, copy, onToggle, onCancel, onCancelBatch, onFire, onEdit, onCopyId }: AlarmTableProps): ReactElement {
+  const [stateFilter, setStateFilter] = useState<string>("");
   const [typeFilter, setTypeFilter] = useState<string>("");
   const [sessionFilter, setSessionFilter] = useState<string>("");
   const [sortKey, setSortKey] = useState<SortKey>("nextDue");
   const [expandedAlarm, setExpandedAlarm] = useState<string | null>(null);
+  const [collapsedBatches, setCollapsedBatches] = useState<ReadonlySet<string>>(new Set());
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  // Live countdown clock: re-render every 30s so remaining-time labels stay fresh.
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => { clearInterval(timer); };
+  }, []);
 
-  const stateOptions = useMemo(() => {
-    const set = new Set(alarms.map((alarm) => alarm.state));
-    return [...set].sort();
-  }, [alarms]);
+  const toggleBatch = (batchId: string) => {
+    setCollapsedBatches((previous) => {
+      const next = new Set(previous);
+      if (next.has(batchId)) next.delete(batchId);
+      else next.add(batchId);
+      return next;
+    });
+  };
 
   const sessionOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -242,16 +355,28 @@ export function AlarmTable({ alarms, runsByAlarm, showSession, busy, copy, onTog
     return sorted;
   }, [alarms, stateFilter, typeFilter, sessionFilter, sortKey]);
 
+  const groups = useMemo(() => groupVisibleRows(visible), [visible]);
+
   const colSpan = showSession === true ? 8 : 7;
+
+  const stateTabs: ReadonlyArray<{ value: string; label: string }> = [
+    { value: "", label: copy.filterAllStates },
+    { value: "active", label: copy.filterActive },
+    { value: "failed", label: copy.filterFailed },
+    { value: "history", label: copy.filterHistory }
+  ];
 
   return (
     <div className="dshp-table-wrap">
       <div className="dshp-toolbar">
-        <select className="dshp-input" value={stateFilter} onChange={(e) => setStateFilter(e.target.value)}>
-          <option value="active">{copy.filterActive}</option>
-          <option value="">{copy.filterAllStates}</option>
-          {stateOptions.map((value) => <option key={value} value={value}>{stateLabel(copy, value)}</option>)}
-        </select>
+        <div className="dshp-filter-tabs" role="group">
+          {stateTabs.map((tab) => (
+            <button key={tab.value} className={"dshp-btn dshp-btn-sm" + (stateFilter === tab.value ? " dshp-tab-active" : "")}
+              onClick={() => setStateFilter(tab.value)}>
+              {tab.label}
+            </button>
+          ))}
+        </div>
         <select className="dshp-input" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
           <option value="">{copy.filterAllTypes}</option>
           <option value="once">{copy.typeOnce}</option>
@@ -287,81 +412,32 @@ export function AlarmTable({ alarms, runsByAlarm, showSession, busy, copy, onTog
           </tr>
         </thead>
         <tbody>
-          {visible.map((alarm) => {
-            const runs = runsByAlarm.get(alarm.id) ?? [];
-            const expanded = expandedAlarm === alarm.id;
-            return (
-              <Fragment key={alarm.id}>
-                <tr>
-                  <td>
-                    <div className="dshp-cell-main" title={alarm.prompt}>{alarm.prompt}</div>
-                    <div className="dshp-cell-dim">
-                      {stateLabel(copy, alarm.state)}
-                      {alarm.respectQuietHours ? <span className="dshp-pill dshp-pill-plain" style={{ marginLeft: 6 }}>{copy.quietLabel}</span> : null}
-                    </div>
-                  </td>
-                  <td><StatePill copy={copy} state={alarm.state} /></td>
-                  <td>
-                    <span className="dshp-pill dshp-pill-plain">{typeLabel(copy, alarm.type)}</span>
-                    {alarm.type === "file" ? (
-                      <div className="dshp-cell-dim" style={{ marginTop: 2 }} title={alarm.scheduleFile}>
-                        {alarm.scheduleFile} · {alarm.declaredEntries ?? 0} {copy.declaredEntries}
-                      </div>
-                    ) : null}
-                    {alarm.jitterSeconds !== undefined && alarm.jitterSeconds > 0 ? (
-                      <span className="dshp-pill dshp-pill-accent" style={{ marginLeft: 4 }} title={copy.jitterSeconds}>±{alarm.jitterSeconds}s</span>
-                    ) : null}
-                  </td>
-                  <td>
-                    <span className="dshp-pill dshp-pill-plain">{targetLabel(copy, alarm.targetMode)}</span>
-                    {targetDetail(alarm)}
-                  </td>
-                  <td className="dshp-cell-mono">{fmtInstant(alarm.nextDueAt, copy.dateTimeLocale)}</td>
-                  {showSession === true ? (
-                    <td>
-                      <span className="dshp-session-cell">{fmtSession(alarm.sessionId, alarm.sessionTitle, copy)}</span>
-                      <button
-                        className="dshp-copy-btn"
-                        title={copy.copyId}
-                        aria-label={copy.copyId}
-                        onClick={(e) => { e.stopPropagation(); onCopyId(alarm.sessionId); }}
-                      >⧉</button>
-                    </td>
-                  ) : null}
-                  <td>
-                    <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => setExpandedAlarm(expanded ? null : alarm.id)}>
-                      {expanded ? copy.hideHistory : copy.history} ({runs.length})
-                    </button>
-                  </td>
-                  <td>
-                    <div className="dshp-btn-row">
-                      {alarm.state === "scheduled" || alarm.state === "overdue" ? (
-                        <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onToggle(alarm.id)}>{copy.pause}</button>
-                      ) : null}
-                      {alarm.state === "paused" ? (
-                        <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onToggle(alarm.id)}>{copy.resume}</button>
-                      ) : null}
-                      {alarm.state === "scheduled" || alarm.state === "overdue" || alarm.state === "paused" ? (
-                        <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onEdit(alarm.id)}>{copy.edit}</button>
-                      ) : null}
-                      {alarm.state === "scheduled" || alarm.state === "overdue" || alarm.state === "paused" ? (
-                        <button className="dshp-btn dshp-btn-sm dshp-btn-danger" disabled={busy} onClick={() => onCancel(alarm.id)}>{copy.cancel}</button>
-                      ) : null}
-                      {alarm.type !== "file" && (alarm.state === "scheduled" || alarm.state === "overdue" || alarm.state === "paused") ? (
-                        <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onFire(alarm.id)}>{copy.fire}</button>
-                      ) : null}
-                    </div>
-                  </td>
-                </tr>
-                {expanded ? (
-                  <tr className="dshp-history-row">
+          {groups.map((group) => {
+            if (group.kind === "batch") {
+              const collapsed = collapsedBatches.has(group.batchId);
+              const cancellable = cancellableBatchCount(alarms, group.batchId);
+              return (
+                <Fragment key={"batch:" + group.batchId}>
+                  <tr className="dshp-batch-row">
                     <td colSpan={colSpan}>
-                      <RunsTable runs={runs} copy={copy} />
+                      <div className="dshp-batch-head">
+                        <span className="dshp-batch-label">{copy.batchLabel + " " + group.batchId}</span>
+                        <span className="dshp-cell-dim">{copy.batchCount.replace("{n}", String(group.rows.length))}</span>
+                        <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => toggleBatch(group.batchId)}>
+                          {collapsed ? copy.batchExpand : copy.batchCollapse}
+                        </button>
+                        <button className="dshp-btn dshp-btn-sm dshp-btn-danger" disabled={busy || cancellable === 0}
+                          onClick={() => onCancelBatch(group.batchId)}>
+                          {copy.cancelBatch + " (" + cancellable + ")"}
+                        </button>
+                      </div>
                     </td>
                   </tr>
-                ) : null}
-              </Fragment>
-            );
+                  {collapsed ? null : group.rows.map((alarm) => renderAlarmRow(alarm))}
+                </Fragment>
+              );
+            }
+            return renderAlarmRow(group.alarm);
           })}
           {visible.length === 0 ? (
             <tr><td colSpan={colSpan}><div className="dshp-empty">{copy.emptyAlarms}</div></td></tr>
@@ -370,6 +446,106 @@ export function AlarmTable({ alarms, runsByAlarm, showSession, busy, copy, onTog
       </table>
     </div>
   );
+
+  function renderAlarmRow(alarm: AlarmRow): ReactElement {
+    const runs = runsByAlarm.get(alarm.id) ?? [];
+    const expanded = expandedAlarm === alarm.id;
+    const headline = alarmHeadline(alarm);
+    const failed = alarm.state === "failed";
+    const terminal = failed || alarm.state === "completed" || alarm.state === "cancelled";
+    return (
+      <Fragment key={alarm.id}>
+        <tr className={failed ? "dshp-row-failed" : undefined}>
+          <td>
+            {headline.fromNote ? (
+              <>
+                <div className="dshp-cell-main dshp-cell-note" title={alarm.note}>{headline.text}</div>
+                <div className="dshp-cell-dim" title={alarm.prompt}>{promptPreview(alarm.prompt)}</div>
+              </>
+            ) : (
+              <div className="dshp-cell-main" title={alarm.prompt}>{headline.text}</div>
+            )}
+            <div className="dshp-cell-dim">
+              {stateLabel(copy, alarm.state)}
+              {alarm.respectQuietHours ? <span className="dshp-pill dshp-pill-plain" style={{ marginLeft: 6 }}>{copy.quietLabel}</span> : null}
+              {alarm.batchId !== undefined && alarm.batchId !== "" ? <span className="dshp-pill dshp-pill-plain" style={{ marginLeft: 6 }}>{copy.batchLabel + " " + alarm.batchId}</span> : null}
+            </div>
+            {failed ? (
+              <div className="dshp-error-inline">
+                {copy.lastErrorLabel + ": " + (alarm.lastError ?? "")}
+                {alarm.lastErrorAt !== undefined && alarm.lastErrorAt !== "" ? " · " + copy.lastErrorAtLabel + ": " + fmtInstant(alarm.lastErrorAt, copy.dateTimeLocale) : ""}
+              </div>
+            ) : null}
+          </td>
+          <td><StatePill copy={copy} state={alarm.state} /></td>
+          <td>
+            <span className="dshp-pill dshp-pill-plain">{typeLabel(copy, alarm.type)}</span>
+            {alarm.type === "file" ? (
+              <div className="dshp-cell-dim" style={{ marginTop: 2 }} title={alarm.scheduleFile}>
+                {alarm.scheduleFile} · {alarm.declaredEntries ?? 0} {copy.declaredEntries}
+              </div>
+            ) : null}
+            {alarm.jitterSeconds !== undefined && alarm.jitterSeconds > 0 ? (
+              <span className="dshp-pill dshp-pill-accent" style={{ marginLeft: 4 }} title={copy.jitterSeconds}>±{alarm.jitterSeconds}s</span>
+            ) : null}
+          </td>
+          <td>
+            <span className="dshp-pill dshp-pill-plain">{targetLabel(copy, alarm.targetMode)}</span>
+            {targetDetail(alarm)}
+          </td>
+          <td className="dshp-cell-mono">
+            {fmtInstant(alarm.nextDueAt, copy.dateTimeLocale)}
+            {!terminal ? <div><span className="dshp-countdown">{countdownLabel(alarm.nextDueAt, nowMs, copy)}</span></div> : null}
+          </td>
+          {showSession === true ? (
+            <td>
+              <span className="dshp-session-cell">{fmtSession(alarm.sessionId, alarm.sessionTitle, copy)}</span>
+              <button
+                className="dshp-copy-btn"
+                title={copy.copyId}
+                aria-label={copy.copyId}
+                onClick={(e) => { e.stopPropagation(); onCopyId(alarm.sessionId); }}
+              >⧉</button>
+            </td>
+          ) : null}
+          <td>
+            <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => setExpandedAlarm(expanded ? null : alarm.id)}>
+              {expanded ? copy.hideHistory : copy.history} ({runs.length})
+            </button>
+          </td>
+          <td>
+            <div className="dshp-btn-row">
+              {terminal ? (
+                <button className="dshp-btn dshp-btn-sm dshp-btn-danger" disabled={busy} onClick={() => onCancel(alarm.id)}>{copy.clearFailed}</button>
+              ) : null}
+              {!terminal && (alarm.state === "scheduled" || alarm.state === "overdue") ? (
+                <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onToggle(alarm.id)}>{copy.pause}</button>
+              ) : null}
+              {!terminal && alarm.state === "paused" ? (
+                <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onToggle(alarm.id)}>{copy.resume}</button>
+              ) : null}
+              {!terminal && (alarm.state === "scheduled" || alarm.state === "overdue" || alarm.state === "paused") ? (
+                <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onEdit(alarm.id)}>{copy.edit}</button>
+              ) : null}
+              {!terminal && (alarm.state === "scheduled" || alarm.state === "overdue" || alarm.state === "paused") ? (
+                <button className="dshp-btn dshp-btn-sm dshp-btn-danger" disabled={busy} onClick={() => onCancel(alarm.id)}>{copy.cancel}</button>
+              ) : null}
+              {!terminal && alarm.type !== "file" && (alarm.state === "scheduled" || alarm.state === "overdue" || alarm.state === "paused") ? (
+                <button className="dshp-btn dshp-btn-sm" disabled={busy} onClick={() => onFire(alarm.id)}>{copy.fire}</button>
+              ) : null}
+            </div>
+          </td>
+        </tr>
+        {expanded ? (
+          <tr className="dshp-history-row">
+            <td colSpan={colSpan}>
+              <RunsTable runs={runs} copy={copy} />
+            </td>
+          </tr>
+        ) : null}
+      </Fragment>
+    );
+  }
 }
 
 function StatePill({ copy, state }: { copy: ProactivePanelCopy; state: string }): ReactElement {
@@ -481,7 +657,25 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
   const kind = form.kind ?? "every";
   const mode = form.targetMode ?? "resume";
   const pickKind = (nextKind: PanelCreateForm["kind"]) => {
-    if (nextKind === "every") setForm({ ...form, kind: nextKind, everySeconds: form.everySeconds ?? 3600 });
+    if (nextKind === "spread") {
+      // Spread creates a NEW batch; an existing alarm is never edited into a
+      // spread (edit submits the plain create dialect instead).
+      if (editing === true) return;
+      setForm({
+        ...form,
+        kind: "spread",
+        // Spread alarms always target a session (resume/session): normalize a
+        // stale mode/source left over from another kind so the single session
+        // input in the spread target section is what actually gets sent.
+        targetMode: "resume",
+        targetSource: "session",
+        spreadStartSeconds: form.spreadStartSeconds ?? SPREAD_FORM_DEFAULTS.spreadStartSeconds,
+        spreadEndSeconds: form.spreadEndSeconds ?? SPREAD_FORM_DEFAULTS.spreadEndSeconds,
+        spreadCount: form.spreadCount ?? SPREAD_FORM_DEFAULTS.spreadCount,
+        spreadMinGapSeconds: form.spreadMinGapSeconds ?? SPREAD_FORM_DEFAULTS.spreadMinGapSeconds
+      });
+    }
+    else if (nextKind === "every") setForm({ ...form, kind: nextKind, everySeconds: form.everySeconds ?? 3600 });
     else if (nextKind === "cron") setForm({ ...form, kind: nextKind, cron: form.cron ?? "" });
     else if (nextKind === "file") setForm({ ...form, kind: nextKind, scheduleFile: form.scheduleFile ?? "" });
     // "once" needs a concrete delay so the submit guard passes immediately
@@ -489,8 +683,11 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
     else setForm({ ...form, kind: nextKind, afterSeconds: form.afterSeconds ?? (form.atDate !== undefined && form.atDate !== "" ? undefined : 3600) });
   };
   const targetId = targetIdRaw;
-  const sessionTargeted = mode === "resume" || mode === "fork";
-  const source = sessionTargeted ? (form.targetSource ?? "session") : undefined;
+  const spreadMode = kind === "spread";
+  // Spread alarms always wake a session (resume/session): the target section
+  // offers only the session-id input in spread mode.
+  const sessionTargeted = spreadMode ? true : (mode === "resume" || mode === "fork");
+  const source: NonNullable<PanelCreateForm["targetSource"]> | undefined = spreadMode ? "session" : (sessionTargeted ? (form.targetSource ?? "session") : undefined);
   const sessionSourced = source === "session";
   const targetInvalid = sessionTargeted && sessionSourced && targetId !== "" && !isValidSessionId(targetId);
   // Live title lookup: shown the moment the typed id matches a known session
@@ -510,12 +707,15 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
   const presets = knownPresets ?? [];
   const presetSelected = (form.targetPresetId ?? "").trim();
   const presetSourced = sessionTargeted && source === "preset";
+  const spreadCheck = kind === "spread" ? validateSpreadForm(form) : ({ ok: true } as const);
   const canSubmit =
-    (form.prompt ?? "").trim() !== "" &&
+    !(editing === true && kind === "spread") &&
+    (form.note ?? "").length <= MAX_NOTE_LENGTH &&
     (kind !== "every" || (form.everySeconds ?? 0) >= 300) &&
     (kind !== "cron" || (form.cron ?? "").trim() !== "") &&
     (kind !== "once" || (form.afterSeconds !== undefined && (form.afterSeconds ?? 0) > 0) || ((form.atDate ?? "") !== "" && (form.atTime ?? "") !== "")) &&
     (kind !== "file" || isScheduleFilePath(form.scheduleFile)) &&
+    (kind !== "spread" || spreadCheck.ok) &&
     (sessionTargeted && sessionSourced ? targetId !== "" && !targetInvalid : true) &&
     (sessionTargeted && source === "workspace" ? workspaceSelected !== "" : true) &&
     (presetSourced ? presetSelected !== "" : true);
@@ -527,6 +727,11 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
         <div className="dshp-field">
           <label className="dshp-field-label">{copy.prompt}</label>
           <input className="dshp-input dshp-grow" value={form.prompt ?? ""} maxLength={MAX_PROMPT_LENGTH} placeholder={copy.promptPlaceholder} onChange={(e) => setForm({ ...form, prompt: e.target.value })} />
+          <div className="dshp-cell-dim">{copy.promptOptionalHint}</div>
+        </div>
+        <div className="dshp-field">
+          <label className="dshp-field-label">{copy.noteLabel}</label>
+          <input className="dshp-input dshp-grow" value={form.note ?? ""} maxLength={MAX_NOTE_LENGTH} placeholder={copy.notePlaceholder} onChange={(e) => setForm({ ...form, note: e.target.value })} />
         </div>
         <div className="dshp-field-row">
           <div className="dshp-field" style={{ flex: 1, minWidth: 220 }}>
@@ -537,20 +742,81 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
                   {typeLabel(copy, k)}
                 </button>
               ))}
+              {editing === true ? null : (
+                <button className={"dshp-btn dshp-btn-sm" + (kind === "spread" ? " dshp-btn-primary" : "")} onClick={() => pickKind("spread")}>
+                  {typeLabel(copy, "spread")}
+                </button>
+              )}
             </div>
           </div>
-          <div className="dshp-field" style={{ flex: 1, minWidth: 220 }}>
-            <label className="dshp-field-label">{copy.jitterSeconds}</label>
-            <input className="dshp-input" type="number" min={0} max={86400} step={1} value={form.jitterSeconds ?? 0}
-              placeholder={copy.jitterPlaceholder}
-              onChange={(e) => {
-                const value = Number(e.target.value);
-                setForm({ ...form, jitterSeconds: Number.isFinite(value) ? Math.max(0, Math.min(86400, Math.floor(value))) : 0 });
-              }} />
-            <div className="dshp-cell-dim">{copy.jitterEveryHint}</div>
-          </div>
+          {kind !== "spread" ? (
+            <div className="dshp-field" style={{ flex: 1, minWidth: 220 }}>
+              <label className="dshp-field-label">{copy.jitterSeconds}</label>
+              <input className="dshp-input" type="number" min={0} max={86400} step={1} value={form.jitterSeconds ?? 0}
+                placeholder={copy.jitterPlaceholder}
+                onChange={(e) => {
+                  const value = Number(e.target.value);
+                  setForm({ ...form, jitterSeconds: Number.isFinite(value) ? Math.max(0, Math.min(86400, Math.floor(value))) : 0 });
+                }} />
+              <div className="dshp-cell-dim">{copy.jitterEveryHint}</div>
+            </div>
+          ) : null}
         </div>
-        {kind === "once" ? (
+        {kind === "spread" ? (
+          <div className="dshp-field">
+            <div className="dshp-field-row">
+              <div className="dshp-field" style={{ flex: 1, minWidth: 150 }}>
+                <label className="dshp-field-label">{copy.spreadStart}</label>
+                <input className="dshp-input" type="number" min={0.5} step={0.5}
+                  value={String((form.spreadStartSeconds ?? SPREAD_FORM_DEFAULTS.spreadStartSeconds) / 60)}
+                  onChange={(e) => {
+                    const minutes = Number(e.target.value);
+                    setForm({ ...form, spreadStartSeconds: Number.isFinite(minutes) ? Math.round(minutes * 60) : undefined });
+                  }} />
+              </div>
+              <div className="dshp-field" style={{ flex: 1, minWidth: 150 }}>
+                <label className="dshp-field-label">{copy.spreadEnd}</label>
+                <input className="dshp-input" type="number" min={0.5} step={0.5}
+                  value={String((form.spreadEndSeconds ?? SPREAD_FORM_DEFAULTS.spreadEndSeconds) / 60)}
+                  onChange={(e) => {
+                    const minutes = Number(e.target.value);
+                    setForm({ ...form, spreadEndSeconds: Number.isFinite(minutes) ? Math.round(minutes * 60) : undefined });
+                  }} />
+              </div>
+              <div className="dshp-field" style={{ flex: 1, minWidth: 120 }}>
+                <label className="dshp-field-label">{copy.spreadCount}</label>
+                <input className="dshp-input" type="number" min={1} max={MAX_SPREAD_COUNT} step={1}
+                  value={String(form.spreadCount ?? SPREAD_FORM_DEFAULTS.spreadCount)}
+                  onChange={(e) => {
+                    const value = Number(e.target.value);
+                    setForm({ ...form, spreadCount: Number.isFinite(value) ? Math.floor(value) : undefined });
+                  }} />
+              </div>
+              <div className="dshp-field" style={{ flex: 1, minWidth: 140 }}>
+                <label className="dshp-field-label">{copy.spreadMinGap}</label>
+                <input className="dshp-input" type="number" min={1} max={MAX_SPREAD_GAP_SECONDS} step={1}
+                  value={String(form.spreadMinGapSeconds ?? SPREAD_FORM_DEFAULTS.spreadMinGapSeconds)}
+                  onChange={(e) => {
+                    const value = Number(e.target.value);
+                    setForm({ ...form, spreadMinGapSeconds: Number.isFinite(value) ? Math.floor(value) : undefined });
+                  }} />
+              </div>
+            </div>
+            {spreadCheck.ok ? (
+              <div className="dshp-cell-dim">
+                {copy.spreadWindowHint
+                  .replace("{start}", String((form.spreadStartSeconds ?? SPREAD_FORM_DEFAULTS.spreadStartSeconds) / 60))
+                  .replace("{end}", String((form.spreadEndSeconds ?? SPREAD_FORM_DEFAULTS.spreadEndSeconds) / 60))
+                  .replace("{count}", String(form.spreadCount ?? SPREAD_FORM_DEFAULTS.spreadCount))
+                  .replace("{gap}", String(form.spreadMinGapSeconds ?? SPREAD_FORM_DEFAULTS.spreadMinGapSeconds))}
+              </div>
+            ) : (
+              <div className="dshp-field-error">
+                {spreadCheck.reason === "window" ? copy.spreadErrWindow : spreadCheck.reason === "count" ? copy.spreadErrCount : copy.spreadErrGap}
+              </div>
+            )}
+          </div>
+        ) : kind === "once" ? (
           <div className="dshp-field-row">
             <div className="dshp-field" style={{ flex: 1, minWidth: 160 }}>
               <label className="dshp-field-label">{copy.delaySeconds}</label>
@@ -618,6 +884,20 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
             }} />
           <div className="dshp-cell-dim">{copy.minIdleHint}</div>
         </div>
+        {kind === "spread" ? (
+          <div className="dshp-field-row">
+            <div className="dshp-field" style={{ flex: 2, minWidth: 260 }}>
+              <label className="dshp-field-label">{copy.targetSessionId}</label>
+              <input className="dshp-input dshp-grow dshp-input-mono" value={form.targetSessionId ?? ""}
+                placeholder={copy.targetSessionPlaceholder} spellCheck={false} autoComplete="off"
+                onChange={(e) => setForm({ ...form, targetSessionId: e.target.value, targetMode: "resume", targetSource: "session" })} />
+              {targetInvalid ? <div className="dshp-field-error">{copy.invalidSessionId}</div> : null}
+              {targetUnknown ? <div className="dshp-hint-warn">{copy.unknownSession}</div> : null}
+              {targetTitle !== undefined && targetTitle !== "" ? <div className="dshp-cell-dim">{targetTitle}</div> : null}
+              <div className="dshp-cell-dim">{copy.spreadTargetHint}</div>
+            </div>
+          </div>
+        ) : (
         <div className="dshp-field-row">
           <div className="dshp-field" style={{ flex: 1, minWidth: 150 }}>
             <label className="dshp-field-label">{copy.target}</label>
@@ -706,7 +986,8 @@ export function CreateForm({ form, setForm, showForm, setShowForm, busy, copy, o
             </div>
           ) : null}
         </div>
-        {mode === "new" ? (
+        )}
+        {kind !== "spread" && mode === "new" ? (
           <div className="dshp-field-row">
             <div className="dshp-field" style={{ flex: 1, minWidth: 200 }}>
               <label className="dshp-field-label">{copy.newWorkspaceLabel}</label>
@@ -786,6 +1067,7 @@ export function formFromAlarm(alarm: AlarmRow): PanelCreateForm {
   const presetId = alarm.targetPresetId !== undefined && alarm.targetPresetId !== "" ? alarm.targetPresetId : undefined;
   const next: PanelCreateForm = {
     prompt: alarm.prompt,
+    ...(alarm.note !== undefined && alarm.note !== "" ? { note: alarm.note } : {}),
     kind: alarm.type === "every" ? "every" : alarm.type === "cron" ? "cron" : alarm.type === "file" ? "file" : "once",
     ...(alarm.type === "file" ? { scheduleFile: alarm.scheduleFile ?? "" } : {}),
     respectQuietHours: alarm.respectQuietHours,

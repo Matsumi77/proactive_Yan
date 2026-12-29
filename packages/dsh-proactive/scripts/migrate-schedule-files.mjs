@@ -13,8 +13,8 @@
  * 用法（**必须先停 dsh**，否则运行中的进程会用内存状态覆盖本脚本的写入）：
  *
  *   sv stop dsh
- *   node scripts/migrate-schedule-files.mjs /root/.dsh
- *   node scripts/migrate-schedule-files.mjs /root/.dsh /root/agents/yu/.life/wake_schedule.json
+ *   node scripts/migrate-schedule-files.mjs ~/.dsh
+ *   node scripts/migrate-schedule-files.mjs <dsh-home> <dsh-home>/agents/<agent>/.life/wake_schedule.json
  *   sv start dsh
  *
  * 只读 config.json 与 storages/workspace.json；只原子写 proactive/alarms.json。

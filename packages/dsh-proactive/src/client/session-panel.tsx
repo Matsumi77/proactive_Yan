@@ -15,9 +15,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ConvViewProps } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import { ProactiveHostTransport, type PanelSnapshotDto, type WorkspaceInfo } from "./host-api.js";
 import { EMPTY_SOURCE, bindSource, type WorkspacesSource } from "./workspaces-source.js";
-import { createArgsFromForm, type PanelCreateForm } from "../panel/contract.js";
+import { createArgsFromForm, spreadArgsFromForm, type PanelCreateForm } from "../panel/contract.js";
 import {
   AlarmTable, CreateForm, LoadingBlock,
+  cancellableBatchCount, purgeableCount,
   defaultPromptOf, formFromAlarm, newAlarmForm,
   type AlarmRow, type RunRow
 } from "./sections.js";
@@ -40,6 +41,9 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
   // response overwrite the current session's snapshot.
   const sessionRef = useRef(sessionId);
   sessionRef.current = sessionId;
+  // Monotonic snapshot sequence: a slow reload/SSE pull resolving after a newer
+  // action response (or newer reload) must never overwrite the fresher snapshot.
+  const snapshotSeq = useRef(0);
 
   // Workspace rows from the live client service (same store the sidebar
   // reads; subscribe + cached snapshot, no HTTP round trip).
@@ -57,15 +61,16 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
 
   const reload = useCallback(async () => {
     const requested = sessionRef.current;
+    const seq = ++snapshotSeq.current;
     try {
       const next = await transport.stateForHost(requested);
-      if (sessionRef.current !== requested) return; // stale: a newer session is now active
+      if (sessionRef.current !== requested || seq !== snapshotSeq.current) return; // stale: newer session or newer snapshot
       setSnapshot(next.snapshot);
       setKnownSessions(new Map(next.sessions.map((session) => [session.id, session.title])));
       setSessionCwds(new Map(next.sessions.filter((session) => session.cwd !== undefined).map((session) => [session.id, session.cwd as string])));
       setError(null);
     } catch (reason) {
-      if (sessionRef.current !== requested) return;
+      if (sessionRef.current !== requested || seq !== snapshotSeq.current) return;
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   }, [transport]);
@@ -88,9 +93,10 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
    */
   const refresh = useCallback(async () => {
     const requested = sessionRef.current;
+    const seq = ++snapshotSeq.current;
     try {
       const next = await transport.stateForHost(requested);
-      if (sessionRef.current !== requested) return; // stale: a newer session is now active
+      if (sessionRef.current !== requested || seq !== snapshotSeq.current) return; // stale: newer session or newer snapshot
       setSnapshot(next.snapshot);
     } catch {
       /* keep the current snapshot and the error banner */
@@ -100,11 +106,15 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
   const run = useCallback(async (action: Parameters<typeof transport.action>[0]) => {
     if (busy) return;
     const requested = sessionRef.current;
+    // Invalidate any reload/refresh already in flight: the action response is newer.
+    snapshotSeq.current += 1;
     setBusy(true);
     setError(null);
     try {
       const next = await transport.actionForHost(action, requested);
       if (sessionRef.current !== requested) return; // stale action response from a previous session
+      // Invalidate reloads that started while the action was in flight.
+      snapshotSeq.current += 1;
       setSnapshot(next.snapshot);
       setKnownSessions(new Map(next.sessions.map((session) => [session.id, session.title])));
       setSessionCwds(new Map(next.sessions.filter((session) => session.cwd !== undefined).map((session) => [session.id, session.cwd as string])));
@@ -129,11 +139,16 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
   }, [sessionId, knownWorkspaces, sessionCwds]);
 
   const submitCreate = useCallback(async () => {
+    if (form.kind === "spread") {
+      await run({ kind: "create_spread", sessionId, args: spreadArgsFromForm(form) });
+      return;
+    }
     await run({ kind: "create", sessionId, args: createArgsFromForm(form) });
   }, [run, form, sessionId]);
 
   const submitEdit = useCallback(async () => {
-    if (editingId === null) return;
+    // Editing an existing alarm never creates a spread batch: spread is create-only.
+    if (editingId === null || form.kind === "spread") return;
     await run({ kind: "edit", id: editingId, args: createArgsFromForm(form) });
   }, [run, editingId, form]);
 
@@ -196,7 +211,16 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
       <div className="dshp-card">
         <div className="dshp-card-head">
           <span>{copy.alarmsTitle}</span>
-          <span className="dshp-cell-dim">{snapshot?.server.corrupt === true ? copy.storageCorrupt : ""}</span>
+          <div className="dshp-btn-row">
+            <span className="dshp-cell-dim">{snapshot?.server.corrupt === true ? copy.storageCorrupt : ""}</span>
+            <button className="dshp-btn dshp-btn-sm" disabled={busy || purgeableCount(alarms) === 0}
+              onClick={() => {
+                const n = purgeableCount(alarms);
+                if (n > 0 && confirm(copy.confirmPurge.replace("{n}", String(n)))) void run({ kind: "purge_history" });
+              }}>
+              {copy.purgeHistory} ({purgeableCount(alarms)})
+            </button>
+          </div>
         </div>
         <div className="dshp-card-body" style={{ padding: 0 }}>
           {loading ? (
@@ -205,6 +229,10 @@ export function ProactiveSessionPanel(props: ConvViewProps & { workspaces?: Work
             <AlarmTable alarms={alarms} runsByAlarm={runsByAlarm} busy={busy} copy={copy}
               onToggle={(id) => { void run({ kind: "toggle", id }); }}
               onCancel={(id) => { if (confirm(copy.confirmCancel)) void run({ kind: "cancel", id }); }}
+              onCancelBatch={(batchId) => {
+                const n = cancellableBatchCount(alarms, batchId);
+                if (n > 0 && confirm(copy.confirmCancelBatch.replace("{n}", String(n)))) void run({ kind: "cancel_batch", batchId });
+              }}
               onFire={(id) => { void run({ kind: "fire", id }); }}
               onEdit={(id) => openEdit(id)}
               onCopyId={() => undefined} />

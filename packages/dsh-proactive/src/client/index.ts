@@ -1,10 +1,12 @@
 /**
- * Browser half of dsh-proactive. Two surfaces:
+ * Browser half of dsh-proactive. The surface auto-mounted under DSH 0.4 is:
  *
- *   - settings.section "主动唤醒" — host-wide panel (all sessions' alarms,
- *     global run history, config summary).
- *   - conversation.view tab "主动唤醒" — the session view (this session's
- *     alarms, runs, and session preferences), alongside Chat / Trajectory.
+ *   - settings.section "主动唤醒" — the host-wide control center (all
+ *     sessions' alarms, run history, spread batches, failure echo, history
+ *     purge, embedded global config editor and the shared create form).
+ *
+ * The session-scoped view component (session-panel.tsx) is kept in source but
+ * this build does not register a conversation.view slot for it.
  *
  * Mounting problems are logged, never thrown — an external plugin must not
  * take the GUI down.
@@ -28,7 +30,7 @@ import { zh, en } from "./locales.js";
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface LocaleNamespaceMap {
     /** Panel + tab surface copy (v4 vocabulary: new/resume/fork × session/workspace/preset sources). */
-    "dsh-proactive": "tabLabel" | "globalTitle" | "sessionTitle" | "sessionSubtitle" | "refresh" | "newAlarm" | "create" | "save" | "cancel" | "pause" | "resume" | "fire" | "edit" | "history" | "hideHistory" | "copyId" | "copied" | "alarmsTitle" | "alarms" | "session" | "prompt" | "promptPlaceholder" | "state" | "nextDue" | "type" | "target" | "emptyAlarms" | "emptyRuns" | "filterActive" | "filterAllStates" | "filterAllSessions" | "filterAllTypes" | "sortBy" | "sortNextDue" | "sortCreated" | "sortPrompt" | "stateScheduled" | "stateOverdue" | "stateInFlight" | "stateCompleted" | "stateCancelled" | "stateFailed" | "statePaused" | "typeOnce" | "typeEvery" | "typeCron" | "typeFile" | "scheduleFile" | "scheduleFilePlaceholder" | "scheduleFileHint" | "declaredEntries" | "syncLast" | "scheduleFilePathInvalid" | "targetResume" | "targetFork" | "targetNew" | "targetWorkspace" | "targetSourceLabel" | "sourceSession" | "sourceWorkspace" | "sourcePreset" | "presetSourceHint" | "targetWorkspaceLabel" | "workspaceHint" | "workspacePickPlaceholder" | "noWorkspaces" | "targetPresetLabel" | "presetPickPlaceholder" | "presetIdPlaceholder" | "noPresets" | "newWorkspaceLabel" | "newPresetLabel" | "newModelLabel" | "newConfigHint" | "providerPlaceholder" | "modelPlaceholder" | "quietLabel" | "runTime" | "runDecision" | "runBudget" | "runSummary" | "thinkingPrefix" | "replyPrefix" | "delaySeconds" | "atDateTime" | "everySeconds" | "cronExpression" | "cronPlaceholder" | "jitterSeconds" | "jitterPlaceholder" | "jitterEveryHint" | "minIdleSeconds" | "minIdlePlaceholder" | "minIdleHint" | "respectQuietHours" | "quietHint" | "targetSessionId" | "forkSourceSessionId" | "targetSessionPlaceholder" | "invalidSessionId" | "unknownSession" | "decisionNoReply" | "decisionReply" | "decisionSkipped" | "decisionFailed" | "newSessionHint" | "budget" | "perDay" | "quietHours" | "quietHoursStart" | "quietHoursEnd" | "globalView" | "configSectionTitle" | "configSectionDesc" | "enabledToggle" | "silentWakeCompactionToggle" | "silentWakeCompactionHint" | "defaultPromptLabel" | "defaultPromptHint" | "saveConfig" | "saved" | "loading" | "close" | "openSettings" | "error" | "confirmCancel" | "storageCorrupt" | "hostPanelLabel" | "dateTimeLocale";
+    "dsh-proactive": "tabLabel" | "globalTitle" | "sessionTitle" | "sessionSubtitle" | "refresh" | "newAlarm" | "create" | "save" | "cancel" | "pause" | "resume" | "fire" | "edit" | "history" | "hideHistory" | "copyId" | "copied" | "alarmsTitle" | "alarms" | "session" | "prompt" | "promptPlaceholder" | "state" | "nextDue" | "type" | "target" | "emptyAlarms" | "emptyRuns" | "filterActive" | "filterAllStates" | "filterAllSessions" | "filterAllTypes" | "sortBy" | "sortNextDue" | "sortCreated" | "sortPrompt" | "stateScheduled" | "stateOverdue" | "stateInFlight" | "stateCompleted" | "stateCancelled" | "stateFailed" | "statePaused" | "typeOnce" | "typeEvery" | "typeCron" | "typeFile" | "scheduleFile" | "scheduleFilePlaceholder" | "scheduleFileHint" | "declaredEntries" | "syncLast" | "scheduleFilePathInvalid" | "targetResume" | "targetFork" | "targetNew" | "targetWorkspace" | "targetSourceLabel" | "sourceSession" | "sourceWorkspace" | "sourcePreset" | "presetSourceHint" | "targetWorkspaceLabel" | "workspaceHint" | "workspacePickPlaceholder" | "noWorkspaces" | "targetPresetLabel" | "presetPickPlaceholder" | "presetIdPlaceholder" | "noPresets" | "newWorkspaceLabel" | "newPresetLabel" | "newModelLabel" | "newConfigHint" | "providerPlaceholder" | "modelPlaceholder" | "quietLabel" | "runTime" | "runDecision" | "runBudget" | "runSummary" | "thinkingPrefix" | "replyPrefix" | "delaySeconds" | "atDateTime" | "everySeconds" | "cronExpression" | "cronPlaceholder" | "jitterSeconds" | "jitterPlaceholder" | "jitterEveryHint" | "minIdleSeconds" | "minIdlePlaceholder" | "minIdleHint" | "respectQuietHours" | "quietHint" | "targetSessionId" | "forkSourceSessionId" | "targetSessionPlaceholder" | "invalidSessionId" | "unknownSession" | "decisionNoReply" | "decisionReply" | "decisionSkipped" | "decisionFailed" | "newSessionHint" | "budget" | "perDay" | "quietHours" | "quietHoursStart" | "quietHoursEnd" | "globalView" | "configSectionTitle" | "configSectionDesc" | "enabledToggle" | "silentWakeCompactionToggle" | "silentWakeCompactionHint" | "defaultPromptLabel" | "defaultPromptHint" | "saveConfig" | "saved" | "loading" | "close" | "openSettings" | "error" | "confirmCancel" | "storageCorrupt" | "hostPanelLabel" | "dateTimeLocale" | "typeSpread" | "noteLabel" | "notePlaceholder" | "promptOptionalHint" | "batchLabel" | "batchCount" | "batchCollapse" | "batchExpand" | "cancelBatch" | "confirmCancelBatch" | "clearFailed" | "lastErrorLabel" | "lastErrorAtLabel" | "filterFailed" | "filterHistory" | "purgeHistory" | "confirmPurge" | "countdownDue" | "spreadStart" | "spreadEnd" | "spreadCount" | "spreadMinGap" | "spreadWindowHint" | "spreadErrWindow" | "spreadErrCount" | "spreadErrGap" | "spreadTargetHint";
   }
 }
 
@@ -38,8 +40,8 @@ export const inject = ["slots", "remote", "connection", "locale"];
 const NS = "dsh-proactive" as const;
 
 /**
- * Mount both surfaces. Runs once per page lifetime: a duplicated client
- * injection would otherwise register second section/tab entries.
+ * Mount the settings.section panel. Runs once per page lifetime: a duplicated
+ * client injection would otherwise register a second section entry.
  */
 export function apply(ctx: ClientContext): void {
   injectProactiveStyles();
@@ -94,5 +96,5 @@ export function apply(ctx: ClientContext): void {
     console.error("[dsh-proactive] settings.section registration failed", error);
   }
 
-  if (anyApplied) console.info("[dsh-proactive] panel surfaces mounted (settings.section + conversation.view)");
+  if (anyApplied) console.info("[dsh-proactive] settings panel surface mounted (settings.section)");
 }

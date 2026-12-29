@@ -8,10 +8,12 @@
  * and the final assistant message. The slice is anchored to the wake framing
  * notice (user/message with source.kind=plugin) so a pending pre-wake turn is
  * never misattributed. A settled turn with no visible chat text is
- * "no_reply" (deep silence); compaction is explicit opt-in — ONLY a
- * proactive_reclaim call marks the turn compactable (reclaimable). Everything
- * else (implicit silence, any other tool's silence, failed turns) keeps the
- * exchange on the model surface. Visible chat text is charged one budget unit.
+ * "no_reply" (deep silence); compaction is explicit opt-in — ONLY a reclaim
+ * call (the unified `proactive` tool with op=reclaim, or the legacy
+ * `proactive_reclaim` tool kept for historical logs) marks the turn
+ * compactable (reclaimable). Everything else (implicit silence, any other
+ * tool's silence, failed turns) keeps the exchange on the model surface.
+ * Visible chat text is charged one budget unit.
  */
 
 import { isRecord, type RunDecision } from "./domain.js";
@@ -33,28 +35,32 @@ export interface WakeAnalysis {
   reasoningSummary?: string;
   /** Truncated visible-reply summary of the turn, for the run history. */
   replySummary?: string;
-  /** The proactive_reclaim reason the model gave for staying silent, for the run history. */
+  /** The reclaim reason the model gave for staying silent, for the run history. */
   noReplyReason?: string;
   /**
    * Whether the settled wake turn should be compacted off the model surface
    * (subject to the silentWakeCompaction gate in the driver). Compaction is
-   * EXPLICIT OPT-IN: only a silence signaled by the proactive_reclaim tool
-   * call reclaims the turn. Everything else — an implicit no-text turn, a
-   * "no_reply" tool call (e.g. dsh-im's), a visible reply, or a failed/aborted
-   * turn — keeps the exchange on the model surface. Nothing is erased unless
-   * the model asserted the turn is reclaimable.
+   * EXPLICIT OPT-IN: only a silence signaled by a reclaim tool call
+   * (`proactive` with op=reclaim, or the legacy `proactive_reclaim`) reclaims
+   * the turn. Everything else — an implicit no-text turn, a "no_reply" tool
+   * call (e.g. dsh-im's), a visible reply, or a failed/aborted turn — keeps
+   * the exchange on the model surface. Nothing is erased unless the model
+   * asserted the turn is reclaimable.
    */
   compactable: boolean;
 }
 
 /**
- * The proactive wake's own silence tool: calling it reclaims the turn
- * (collapses the wake exchange off the model surface via compaction) and
- * records an optional reason in the run history. This is the ONLY thing that
- * triggers compaction — the observer deliberately knows nothing about any
- * other plugin's tools (no name matching, no coupling).
+ * The proactive wake's own silence tools: calling `proactive` with
+ * op=reclaim (current) or the legacy `proactive_reclaim` (historical logs)
+ * reclaims the turn (collapses the wake exchange off the model surface via
+ * compaction) and records an optional reason in the run history. This is the
+ * ONLY thing that triggers compaction — the observer deliberately knows
+ * nothing about any other plugin's tools (no name matching, no coupling).
  */
 const PROACTIVE_RECLAIM_TOOL = "proactive_reclaim";
+/** The unified tool: only its op=reclaim call is a silence assertion. */
+const PROACTIVE_TOOL = "proactive";
 
 /** Per-field summary cap for the run history (reasoning + reply are stored truncated). */
 export const RUN_SUMMARY_MAX_LENGTH = 200;
@@ -107,7 +113,7 @@ export function extractReasoningBlocks(data: Record<string, unknown>): string[] 
   return [];
 }
 
-/** The proactive_reclaim tool's reason argument from one tool/call event's JSON arguments field, truncated. */
+/** The legacy proactive_reclaim tool's reason argument from one tool/call event's JSON arguments field, truncated. */
 function extractSilenceReason(data: Record<string, unknown>): string | undefined {
   const raw = data["arguments"];
   if (typeof raw !== "string" || raw.length === 0) return undefined;
@@ -120,6 +126,36 @@ function extractSilenceReason(data: Record<string, unknown>): string | undefined
     return trimmed.length > 0 ? truncateSummary(trimmed) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Whether one session event is a proactive silence (reclaim) tool call, and
+ * its optional reason. Recognizes BOTH spellings so pre-unification logs keep
+ * folding:
+ *   - `proactive` with arguments JSON `{ "op": "reclaim", ... }`
+ *   - legacy `proactive_reclaim` (any arguments object)
+ * `proactive` calls with any other op are ordinary tool calls, never silence.
+ */
+export function reclaimCallOf(event: MinimalEvent): { reclaim: boolean; reason?: string } {
+  if (event.type !== "tool/call") return { reclaim: false };
+  const name = typeof event.data["name"] === "string" ? event.data["name"] : "";
+  if (name === PROACTIVE_RECLAIM_TOOL) {
+    const reason = extractSilenceReason(event.data);
+    return reason !== undefined ? { reclaim: true, reason } : { reclaim: true };
+  }
+  if (name !== PROACTIVE_TOOL) return { reclaim: false };
+  const raw = event.data["arguments"];
+  if (typeof raw !== "string" || raw.length === 0) return { reclaim: false };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || parsed["op"] !== "reclaim") return { reclaim: false };
+    const reason = parsed["reason"];
+    if (typeof reason !== "string") return { reclaim: true };
+    const trimmed = reason.trim();
+    return trimmed.length > 0 ? { reclaim: true, reason: truncateSummary(trimmed) } : { reclaim: true };
+  } catch {
+    return { reclaim: false };
   }
 }
 
@@ -191,9 +227,10 @@ export function analyzeWakeTurn(events: readonly MinimalEvent[], startIndex: num
     if (event.type === "tool/call") {
       const name = typeof event.data["name"] === "string" ? event.data["name"] : "";
       if (name.length > 0) toolNames.push(name);
-      if (name === PROACTIVE_RECLAIM_TOOL) {
+      const call = reclaimCallOf(event);
+      if (call.reclaim) {
         proactiveSilence = true;
-        if (noReplyReason === undefined) noReplyReason = extractSilenceReason(event.data);
+        if (noReplyReason === undefined) noReplyReason = call.reason;
       }
     }
   }
@@ -215,10 +252,11 @@ export function analyzeWakeTurn(events: readonly MinimalEvent[], startIndex: num
     note = errorEnd ? "wake turn ended abnormally" : "wake turn did not settle cleanly";
   } else {
     decision = "no_reply";
-    // EXPLICIT OPT-IN ONLY: the model must call proactive_reclaim to reclaim
-    // the turn. An implicit no-text turn (the model just ended with no output,
-    // or stayed silent after work via some other tool) keeps its exchange in
-    // context — nothing is erased without the model's assertion.
+    // EXPLICIT OPT-IN ONLY: the model must call proactive({op:"reclaim"}) (or
+    // the legacy proactive_reclaim) to reclaim the turn. An implicit no-text
+    // turn (the model just ended with no output, or stayed silent after work
+    // via some other tool) keeps its exchange in context — nothing is erased
+    // without the model's assertion.
     compactable = proactiveSilence;
   }
   return {

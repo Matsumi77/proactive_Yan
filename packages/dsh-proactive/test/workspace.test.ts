@@ -8,16 +8,21 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  coldSessionHeaders, createdSessionEligible, createWorkspaceWakePort, listMetadataOf, liveEventsOf, pickWorkspaceTarget,
+  coldSessionHeaders, createdSessionEligible, createWorkspaceWakePort, listMetadataFromCache, listMetadataOf, liveEventsOf, pickWorkspaceTarget,
   resolveWorkspaceArg, resolveWorkspaceWakeTarget, updatedAtOf,
   type LiveSessionLike, type ProjectionCacheLike, type SessionHeaderLike, type SessionPersistenceListRow, type WorkspaceCandidate, type WorkspaceLike, type WorkspaceRegistryFacade
 } from "../src/workspace.js";
 
+const WS_DIR = "/repos/alpha";
+
 function workspace(overrides: Partial<WorkspaceLike> = {}): WorkspaceLike {
   return {
     id: "ws-1",
-    path: "/repos/alpha",
+    defaultEnvironmentId: "env-1",
     title: "alpha",
     sessionIds: [],
     ...overrides
@@ -28,8 +33,16 @@ function registry(overrides: Partial<WorkspaceRegistryFacade> = {}): WorkspaceRe
   const ws = workspace();
   return {
     get: (id: string) => (id === ws.id ? ws : undefined),
-    resolveByPath: async (path: string) => (path === ws.path ? ws : undefined),
+    resolveByPath: async (path: string) => (path === WS_DIR ? ws : undefined),
     archivedSessionIds: [],
+    // dsh 0.4: the workspace directory lives on the registry's environments,
+    // keyed by the workspace's defaultEnvironmentId (Workspace no longer
+    // carries a `path` or `status()`).
+    environments: {
+      mainDirectory: (environmentId: string) => (environmentId === ws.defaultEnvironmentId ? WS_DIR : (() => { throw new Error("unknown environment " + environmentId); })()),
+      unavailable: async (resources: readonly { kind: "dir"; path: string }[]) =>
+        resources.filter((resource) => resource.path !== WS_DIR).map((resource) => ({ ...resource, reason: "missing" }))
+    },
     ...overrides
   };
 }
@@ -182,9 +195,9 @@ function coldHeader(overrides: Partial<SessionHeaderLike> & { id: string }): Ses
 
 function cacheWith(rows: Record<string, { blank: boolean; lastPromptAt: number | null }>): ProjectionCacheLike {
   return {
-    cachedSnapshot: (meta: SessionHeaderLike) => {
+    checkpointRowsForHeader: (meta: SessionHeaderLike) => {
       const row = rows[meta.id];
-      return row === undefined ? undefined : { values: { sessionListMetadata: row } };
+      return row === undefined ? undefined : { sessionListMetadata: { ver: 1, seq: 0, val: row } };
     }
   };
 }
@@ -409,25 +422,95 @@ test("resolveWorkspaceWakeTarget: cold session absent from persistence is not a 
   assert.deepEqual(destination, { kind: "none" });
 });
 
-test("cwdOf: missing workspace directory is a closed error (never mkdir a ghost dir)", async () => {
-  const missingDir = workspace({
-    sessionIds: [],
-    status: async () => "missing-dir" as const
-  });
+test("cwdOf: healthy workspace resolves its main directory through the registry environments", async () => {
   const port = createWorkspaceWakePort({
-    registry: registry({ get: (id: string) => (id === missingDir.id ? missingDir : undefined), resolveByPath: async () => undefined }),
-    liveSessions: () => [],
-    log: () => undefined
-  });
-  const cwd = await port.cwdOf("ws-1");
-  assert.equal((cwd as { error: string }).error.includes("missing"), true);
-
-  const healthy = createWorkspaceWakePort({
     registry: registry({ resolveByPath: async () => undefined }),
     liveSessions: () => [],
     log: () => undefined
   });
-  assert.deepEqual(await healthy.cwdOf("ws-1"), "/repos/alpha");
+  assert.deepEqual(await port.cwdOf("ws-1"), WS_DIR);
+});
+
+test("cwdOf: registry contract drift (no environments) is a closed error", async () => {
+  const drifted = registry({ resolveByPath: async () => undefined });
+  delete drifted.environments;
+  const port = createWorkspaceWakePort({ registry: drifted, liveSessions: () => [], log: () => undefined });
+  const cwd = (await port.cwdOf("ws-1")) as { error?: string };
+  assert.ok(cwd.error?.includes("no environment directory"), "got: " + JSON.stringify(cwd));
+});
+
+test("cwdOf: a throwing mainDirectory (unknown environment) fails closed with the message", async () => {
+  // Point the workspace at an unknown environment id: mainDirectory throws.
+  const broken = workspace({ defaultEnvironmentId: "env-missing" });
+  const brokenPort = createWorkspaceWakePort({
+    registry: registry({
+      get: (id: string) => (id === broken.id ? broken : undefined),
+      resolveByPath: async () => undefined
+    }),
+    liveSessions: () => [],
+    log: () => undefined
+  });
+  const cwd = (await brokenPort.cwdOf("ws-1")) as { error?: string };
+  assert.ok(cwd.error?.includes("directory is unavailable"), "got: " + JSON.stringify(cwd));
+  assert.ok(cwd.error?.includes("unknown environment env-missing"), "the underlying message must surface");
+});
+
+test("cwdOf: missing workspace directory is a closed error (never mkdir a ghost dir)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-proactive-ws-"));
+  try {
+    const absent = join(dir, "not-created");
+    const gone = join(dir, "gone");
+    // No environments.unavailable: the port falls back to fs.stat.
+    const statFallback = createWorkspaceWakePort({
+      registry: registry({
+        resolveByPath: async () => undefined,
+        environments: { mainDirectory: () => absent }
+      }),
+      liveSessions: () => [],
+      log: () => undefined
+    });
+    // The directory does not exist: stat fails with ENOENT -> closed missing error.
+    const missing = await statFallback.cwdOf("ws-1");
+    assert.equal((missing as { error: string }).error.includes("directory is missing"), true, "got: " + JSON.stringify(missing));
+    // unavailable() reporting the resource missing is the same closed error.
+    const unavailable = createWorkspaceWakePort({
+      registry: registry({
+        resolveByPath: async () => undefined,
+        environments: {
+          mainDirectory: () => gone,
+          unavailable: async (resources) => resources.map((resource) => ({ ...resource, reason: "ENOENT" }))
+        }
+      }),
+      liveSessions: () => [],
+      log: () => undefined
+    });
+    const missing2 = await unavailable.cwdOf("ws-1");
+    assert.equal((missing2 as { error: string }).error.includes("directory is missing"), true, "got: " + JSON.stringify(missing2));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("listMetadataFromCache reads sessionListMetadata rows from checkpointRowsForHeader", () => {
+  const header = coldHeader({ id: "s-cold", createdAt: 10 });
+  // Seed headers (fork children) never consult the cache.
+  assert.equal(listMetadataFromCache(cacheWith({ "s-cold": { blank: false, lastPromptAt: 42 } }), coldHeader({ id: "s-cold", createdAt: 10, isSeeded: true })), undefined);
+  // Missing cache / missing row.
+  assert.equal(listMetadataFromCache(undefined, header), undefined);
+  assert.equal(listMetadataFromCache(cacheWith({}), header), undefined);
+  // Happy path: the row's val is projected.
+  assert.deepEqual(listMetadataFromCache(cacheWith({ "s-cold": { blank: false, lastPromptAt: 42 } }), header), { blank: false, lastPromptAt: 42 });
+  // Malformed val (not a record) stays undefined.
+  const malformedVal: ProjectionCacheLike = { checkpointRowsForHeader: () => ({ sessionListMetadata: { ver: 1, seq: 0, val: "nope" } }) };
+  assert.equal(listMetadataFromCache(malformedVal, header), undefined);
+  // A throwing cache never breaks ranking, and the lower-format flag is passed.
+  const seen: Array<{ acceptLowerFormatVersion?: boolean } | undefined> = [];
+  const throwing: ProjectionCacheLike = { checkpointRowsForHeader: (_h, options) => { seen.push(options); throw new Error("corrupt cache"); } };
+  assert.equal(listMetadataFromCache(throwing, header), undefined);
+  assert.deepEqual(seen, [{ acceptLowerFormatVersion: true }]);
+  // lastPromptAt missing/invalid -> null; blank non-true -> false.
+  const partial: ProjectionCacheLike = { checkpointRowsForHeader: () => ({ sessionListMetadata: { ver: 1, seq: 0, val: { blank: "yes", lastPromptAt: "soon" } } }) };
+  assert.deepEqual(listMetadataFromCache(partial, header), { blank: false, lastPromptAt: null });
 });
 
 /* --------------------------------------------- plugin-created exclusion ---- */

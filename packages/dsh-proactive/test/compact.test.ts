@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Session, SessionSeq, deriveEventMessage, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { SessionSeq, deriveEventMessage } from "@deepseek-ai/dsh-session";
 import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { proactiveNoticeSource } from "../src/framing.js";
+import { createFakeSession, type FakeSession } from "./support.js";
 import {
   applyWakeCompaction,
   exchangeNoticeText,
@@ -72,7 +73,7 @@ function logs(): string[] {
 }
 
 /** Append a full silent wake turn (with an interleaved runtime snapshot) to a real session. */
-function appendSilentWake(session: Session): void {
+function appendSilentWake(session: FakeSession): void {
   session.append("turn/start", { turn: 1 });
   session.append("user/message", framingMessage(), { surfaceOp: "append" });
   session.append("user/message", snapshotMessage(), { surfaceOp: "append" });
@@ -82,7 +83,7 @@ function appendSilentWake(session: Session): void {
 }
 
 test("planWakeCompaction splits owned runs around the interleaved snapshot", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   appendSilentWake(session);
   const events = session.snapshotEvents() as unknown as CompactEvent[];
   const plan = planWakeCompaction(events, 0);
@@ -97,7 +98,7 @@ test("planWakeCompaction splits owned runs around the interleaved snapshot", () 
 });
 
 test("planWakeCompaction returns undefined without a framing notice", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   session.append("turn/start", { turn: 1 });
   session.append("user/message", createUserMessage({ content: [{ type: "text", text: "用户的话" }], source: { kind: "user" } }), { surfaceOp: "append" });
   session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
@@ -105,13 +106,13 @@ test("planWakeCompaction returns undefined without a framing notice", () => {
 });
 
 test("planWakeCompaction collapses the region to the framing alone when the turn never settled", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   session.append("user/message", framingMessage(), { surfaceOp: "append" });
   // no turn/start at all (wake never claimed a turn)
   const plan = planWakeCompaction(session.snapshotEvents() as unknown as CompactEvent[], 0);
   assert.deepEqual(plan!.runs, [{ seqs: [0], framing: true }]);
   // turn started but never ended: still framing-only, never touch an open turn
-  const session2 = Session.create("s2" as never);
+  const session2 = createFakeSession("s2");
   session2.append("user/message", framingMessage(), { surfaceOp: "append" });
   session2.append("turn/start", { turn: 1 });
   session2.append("assistant/message", noReplyAssistant(), { surfaceOp: "append" });
@@ -120,7 +121,7 @@ test("planWakeCompaction collapses the region to the framing alone when the turn
 });
 
 test("planWakeCompaction stops at the wake turn's turn/end and skips earlier startIndex noise", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   session.append("user/message", createUserMessage({ content: [{ type: "text", text: "earlier user text" }], source: { kind: "user" } }), { surfaceOp: "append" });
   appendSilentWake(session);
   // a later user turn must stay untouched
@@ -135,7 +136,7 @@ test("planWakeCompaction stops at the wake turn's turn/end and skips earlier sta
 });
 
 test("applyWakeCompaction collapses the surface: tombstone in, wake exchange folded to a notice", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   appendSilentWake(session);
   const events = session.snapshotEvents() as unknown as CompactEvent[];
   const plan = planWakeCompaction(events, 0)!;
@@ -158,7 +159,7 @@ test("applyWakeCompaction collapses the surface: tombstone in, wake exchange fol
   // exchange folds into a one-line notice the same way a /compact checkpoint
   // does.
   const derived = session.surface.nodes
-    .map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as SessionEvent))
+    .map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as never))
     .filter((message) => message !== null);
   assert.equal(derived.length, 3);
   const texts = derived.map((message) => (message.role === "user" && message.content[0].type === "text" ? message.content[0].text : "<non-text>"));
@@ -177,7 +178,7 @@ test("applyWakeCompaction collapses the surface: tombstone in, wake exchange fol
 });
 
 test("applyWakeCompaction is idempotent-safe: a second plan over the compacted log finds nothing owned", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   appendSilentWake(session);
   const events = session.snapshotEvents() as unknown as CompactEvent[];
   const plan = planWakeCompaction(events, 0)!;
@@ -189,7 +190,7 @@ test("applyWakeCompaction is idempotent-safe: a second plan over the compacted l
 });
 
 test("applyWakeCompaction skips a run whose range a concurrent compaction already shadowed", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   appendSilentWake(session);
   const events = session.snapshotEvents() as unknown as CompactEvent[];
   const plan = planWakeCompaction(events, 0)!;
@@ -218,7 +219,7 @@ test("applyWakeCompaction skips a run whose range a concurrent compaction alread
 test("a run that contains the framing collapses wholesale to a tombstone", () => {
   // No snapshot interleave: framing, assistant and tool/result form ONE owned
   // run, so the whole run is replaced by the framing tombstone.
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   session.append("turn/start", { turn: 1 });
   session.append("user/message", framingMessage(), { surfaceOp: "append" });
   session.append("assistant/message", noReplyAssistant(), { surfaceOp: "append" });
@@ -231,7 +232,7 @@ test("a run that contains the framing collapses wholesale to a tombstone", () =>
   const ok = applyWakeCompaction(session as unknown as CompactSession, plan, alarm, new Date(), "aggressive", undefined, (level: string, message: string) => warnings.push(level + ":" + message));
   assert.equal(ok, true);
   assert.deepEqual(warnings, []);
-  const derived = session.surface.nodes.map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as SessionEvent)).filter((message) => message !== null);
+  const derived = session.surface.nodes.map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as never)).filter((message) => message !== null);
   assert.equal(derived.length, 1);
   assert.ok((derived[0].content[0] as { text: string }).text.startsWith(TOMBSTONE_MARKER));
 });
@@ -265,7 +266,7 @@ test("tombstoneText: off degrades to aggressive text (off is intercepted before 
 });
 
 test("applyWakeCompaction with minimal compaction keeps the reason in the tombstone", () => {
-  const session = Session.create("s1" as never);
+  const session = createFakeSession("s1");
   appendSilentWake(session);
   const events = session.snapshotEvents() as unknown as CompactEvent[];
   const plan = planWakeCompaction(events, 0)!;
@@ -282,7 +283,7 @@ test("applyWakeCompaction with minimal compaction keeps the reason in the tombst
   assert.equal(ok, true);
   assert.deepEqual(warnings, []);
   const derived = session.surface.nodes
-    .map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as SessionEvent))
+    .map((seq) => deriveEventMessage(session.snapshotEvents()[seq] as never))
     .filter((message) => message !== null);
   // tombstone (with reason) + snapshot + fold notice
   assert.equal(derived.length, 3);

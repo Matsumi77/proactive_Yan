@@ -56,6 +56,8 @@ export interface AlarmRowView extends AlarmView {
   sessionTitle: string;
   /** Creation instant (for sorting). */
   createdAt: string;
+  // note / batchId / lastError / lastErrorAt are inherited from AlarmView and
+  // ride along on every row (optional: present only when the alarm carries them).
 }
 
 export interface PanelSnapshot {
@@ -77,6 +79,17 @@ export interface PanelSnapshot {
       removed: number;
       skippedPast: number;
       errors: string[];
+    };
+    /**
+     * Outcome of the most recent destructive panel action (purge_history /
+     * cancel_batch), in memory only. Present only for the latest such action;
+     * any other successful action clears it back to absent.
+     */
+    lastAction?: {
+      kind: "purge_history" | "cancel_batch";
+      removed: number;
+      batchId?: string;
+      at: string;
     };
   };
   config: ConfigView;
@@ -105,14 +118,68 @@ export interface PanelSnapshot {
  */
 export type PanelAction =
   | { kind: "create"; sessionId: string; args: Record<string, unknown> }
+  /** Spread create: N one-shot wakes scattered in a window under one batch_id. */
+  | { kind: "create_spread"; sessionId: string; args: SpreadCreateArgs }
   | { kind: "edit"; id: string; args: Record<string, unknown> }
   | { kind: "cancel"; id: string }
+  /**
+   * Remove the still-cancelable alarms of one spread batch: only `scheduled`
+   * / `paused` / `failed` members (never `in-flight`, `completed`,
+   * `cancelled`, `declared` children or file handles). See isBatchCancelable.
+   */
+  | { kind: "cancel_batch"; batchId: string }
+  /** Remove completed/cancelled history alarms (never active, failed or file handles). */
+  | { kind: "purge_history" }
   | { kind: "toggle"; id: string }
   | { kind: "fire"; id: string }
   /** Persist + hot-apply a partial global configuration patch. */
   | { kind: "update_config"; patch: Record<string, unknown> };
 
 export type PanelErrorCode = ProactiveErrorCode | "bad_action" | "forbidden" | "invalid_prefs" | "scope_mismatch";
+
+/**
+ * Stored-alarm eligibility for `cancel_batch`: a member of that batch that
+ * has not fired yet or failed. An `in-flight` alarm is a wake currently
+ * executing and must never be deleted under it; `completed`/`cancelled`
+ * history, `declared` children and `file` handles are likewise never touched.
+ * Mirrors the client's cancellableBatchCount predicate — keep them in sync.
+ */
+export function isBatchCancelable(alarm: { batchId?: string; type: string; status: string; declared?: unknown }, batchId: string): boolean {
+  return alarm.batchId === batchId &&
+    alarm.declared === undefined &&
+    alarm.type !== "file" &&
+    (alarm.status === "scheduled" || alarm.status === "paused" || alarm.status === "failed");
+}
+
+/**
+ * Stored-alarm eligibility for `purge_history`: completed/cancelled history
+ * rows only — never file handles, `declared` children, or (under a session
+ * scope) another session's rows.
+ */
+export function isHistoryPurgeable(alarm: { type: string; status: string; declared?: unknown; ownerSessionId: string }, sessionId: string | undefined): boolean {
+  return (alarm.status === "completed" || alarm.status === "cancelled") &&
+    alarm.type !== "file" &&
+    alarm.declared === undefined &&
+    (sessionId === undefined || alarm.ownerSessionId === sessionId);
+}
+
+/**
+ * The first id in `ids` that occurs more than once across the WHOLE alarm
+ * table, or undefined when all are unique. The store deletes by id
+ * (`findIndex` → first match), so a duplicated id would make a batch/history
+ * delete hit a different (possibly protected) record than the one selected —
+ * such operations must refuse up front.
+ */
+export function firstDuplicateAlarmId(alarms: readonly { id: string }[], ids: readonly string[]): string | undefined {
+  const counts = new Map<string, number>();
+  for (const alarm of alarms) counts.set(alarm.id, (counts.get(alarm.id) ?? 0) + 1);
+  return ids.find((id) => (counts.get(id) ?? 0) > 1);
+}
+
+/** True when ANY of the given ids is not unique across the whole alarm table. */
+export function hasDuplicateAlarmIds(alarms: readonly { id: string }[], ids: readonly string[]): boolean {
+  return firstDuplicateAlarmId(alarms, ids) !== undefined;
+}
 
 export interface PanelError {
   code: PanelErrorCode;
@@ -144,8 +211,11 @@ export type PanelResult = { ok: true; snapshot: PanelSnapshot } | { ok: false; e
  *    (same capture and skip rules).
  */
 export interface PanelCreateForm {
-  prompt: string;
-  kind: "once" | "every" | "cron" | "file";
+  /** Optional: absent/blank falls back to the host's config.defaultPrompt. */
+  prompt?: string;
+  /** Optional one-line memo (<= MAX_NOTE_LENGTH code points, no line breaks). */
+  note?: string;
+  kind: "once" | "every" | "cron" | "file" | "spread";
   /** once: relative delay in seconds (alternative to atDate/atTime). */
   afterSeconds?: number;
   /** once: local absolute date (alternative to afterSeconds). */
@@ -180,11 +250,70 @@ export interface PanelCreateForm {
   targetProvider?: string;
   /** LLM model id, for targetMode new. */
   targetModel?: string;
+  /* spread (seconds; the UI may edit minutes and convert): window start/end, count, min gap. */
+  spreadStartSeconds?: number;
+  spreadEndSeconds?: number;
+  spreadCount?: number;
+  spreadMinGapSeconds?: number;
+}
+
+/** Defaults for a fresh spread form (30 min window, 3 wakes, 5 min min gap). */
+export const SPREAD_FORM_DEFAULTS = { spreadStartSeconds: 1800, spreadEndSeconds: 5400, spreadCount: 3, spreadMinGapSeconds: 300 } as const;
+
+/**
+ * Closed argument root of the `create_spread` panel action: the four spread
+ * window fields plus the shared high-frequency knobs. Mirrors the keys
+ * validateSpreadCreateArgs accepts (no target_mode/source/workspace/preset,
+ * no compaction, no jitter — a spread batch is always resume/session).
+ */
+export interface SpreadCreateArgs {
+  start_in_seconds: number;
+  end_in_seconds: number;
+  count: number;
+  min_gap_seconds: number;
+  note?: string;
+  prompt?: string;
+  respect_quiet_hours?: boolean;
+  min_idle_seconds?: number;
+  target_session_id?: string;
+  time_zone?: string;
+}
+
+/** Deterministic spread form -> create_spread args mapping (all four window keys always emitted). */
+export function spreadArgsFromForm(form: PanelCreateForm): SpreadCreateArgs {
+  const args: SpreadCreateArgs = {
+    start_in_seconds: form.spreadStartSeconds ?? SPREAD_FORM_DEFAULTS.spreadStartSeconds,
+    end_in_seconds: form.spreadEndSeconds ?? SPREAD_FORM_DEFAULTS.spreadEndSeconds,
+    count: form.spreadCount ?? SPREAD_FORM_DEFAULTS.spreadCount,
+    min_gap_seconds: form.spreadMinGapSeconds ?? SPREAD_FORM_DEFAULTS.spreadMinGapSeconds
+  };
+  const note = (form.note ?? "").trim();
+  if (note !== "") args.note = note;
+  const prompt = (form.prompt ?? "").trim();
+  if (prompt !== "") args.prompt = prompt;
+  if (form.respectQuietHours !== undefined) args.respect_quiet_hours = form.respectQuietHours;
+  if (form.minIdleSeconds !== undefined && form.minIdleSeconds > 0) args.min_idle_seconds = form.minIdleSeconds;
+  if ((form.targetMode ?? "resume") === "resume" && (form.targetSource ?? "session") === "session") {
+    const targetSessionId = (form.targetSessionId ?? "").trim();
+    if (targetSessionId !== "") args.target_session_id = targetSessionId;
+  }
+  const timeZone = (form.timeZone ?? "").trim();
+  if (timeZone !== "") args.time_zone = timeZone;
+  return args;
 }
 
 /** Map a form to the shared argument root so one validator serves both surfaces. */
 export function createArgsFromForm(form: PanelCreateForm): Record<string, unknown> {
-  const args: Record<string, unknown> = { prompt: form.prompt };
+  if (form.kind === "spread") {
+    // Defensive fallback when a caller routes a spread form through the plain
+    // create path; the panel itself sends the dedicated create_spread action.
+    const spread: Record<string, unknown> = { ...spreadArgsFromForm(form) };
+    return spread;
+  }
+  const args: Record<string, unknown> = {};
+  // prompt is optional: blank/absent falls back to config.defaultPrompt host-side.
+  if ((form.prompt ?? "").trim() !== "") args["prompt"] = form.prompt;
+  if ((form.note ?? "").trim() !== "") args["note"] = (form.note ?? "").trim();
   if (form.kind === "file") {
     // Always sent (even empty) so an unfinished form yields the path error
     // rather than "exactly one selector is required".

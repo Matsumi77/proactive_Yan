@@ -12,7 +12,7 @@
 
 import { firesAlarm, isRecord, isToolError, isValidSessionId, targetArgsOf, toAlarmView, instantEpoch, nextDriftingOccurrence, jitterDelay, type Alarm, type RunRecord, type ToolError } from "../domain.js";
 import { nextCronOccurrence } from "../cron.js";
-import { buildAlarm, validateCreateArgs, type CreateSpec } from "../alarm-factory.js";
+import { buildAlarm, buildSpreadAlarms, validateCreateArgs, validateSpreadCreateArgs, type CreateSpec } from "../alarm-factory.js";
 import { canonicalizeScheduleFile, childrenOfHandle, defaultHandleTargetArgs, findScheduleHandle, hasTargetArgs, viewWithDeclaredEntries } from "../schedule-file.js";
 import { wireTimeZones } from "../zone.js";
 import type { ProactiveConfig } from "../config.js";
@@ -20,7 +20,7 @@ import type { ProactiveStore } from "../store.js";
 import type { ProactiveScheduler } from "../scheduler.js";
 import { applyHotConfig, hotSubset, validateSettingsPatch } from "../settings.js";
 import { writeConfigFile } from "../config.js";
-import type { AlarmRowView, PanelAction, PanelError, PanelResult, PanelSnapshot, PresetRosterRow, RunView } from "./contract.js";
+import { firstDuplicateAlarmId, isBatchCancelable, isHistoryPurgeable, type AlarmRowView, type PanelAction, type PanelError, type PanelResult, type PanelSnapshot, type PresetRosterRow, type RunView } from "./contract.js";
 
 const RUNS_WINDOW = 200;
 
@@ -50,6 +50,9 @@ export interface PanelServiceDeps {
 }
 
 export class ProactivePanelService {
+  /** Outcome of the most recent purge_history / cancel_batch action, in memory only. */
+  private lastAction: NonNullable<PanelSnapshot["server"]["lastAction"]> | undefined;
+
   constructor(private readonly deps: PanelServiceDeps) {}
 
   /**
@@ -96,6 +99,7 @@ export class ProactivePanelService {
         now: new Date(now).toISOString(),
         dataDir: this.deps.dataDir,
         corrupt: this.deps.store.corrupt,
+        ...(this.lastAction !== undefined ? { lastAction: this.lastAction } : {}),
         ...(sync !== undefined ? {
           sync: {
             lastAt: new Date(sync.lastAt).toISOString(),
@@ -147,6 +151,9 @@ export class ProactivePanelService {
     const action = input as { action: PanelAction };
     const outcome = await this.runAction(action.action, sessionId);
     if (!outcome.ok) return outcome;
+    // Only the destructive batch/history actions report a lastAction; any
+    // other successful action clears the previous note.
+    if (action.action.kind !== "purge_history" && action.action.kind !== "cancel_batch") this.lastAction = undefined;
     return { ok: true, snapshot: await this.snapshot(sessionId) };
   }
 
@@ -212,12 +219,13 @@ export class ProactivePanelService {
   }
 
   /**
-   * Roll a failed mutation back in memory and surface the durable failure as
-   * persistence_uncertain — the same contract the model tools follow, so the
-   * panel never reports a save that a crash could silently drop.
+   * Surface a failed durable write as persistence_uncertain — the same
+   * contract the model tools follow, so the panel never reports a save that a
+   * crash could silently drop. The rollback itself is done by the store's
+   * exclusive commit lock (the committed snapshot is restored before the
+   * lock is released), so no manual rollback is needed here.
    */
-  private persistFailure(kind: string, rollback: () => void, error: unknown): { ok: false; error: PanelError } {
-    rollback();
+  private persistFailure(kind: string, error: unknown): { ok: false; error: PanelError } {
     this.deps.log("warn", "dsh-proactive: panel " + kind + " persist failed: " + (error instanceof Error ? error.message : String(error)));
     return { ok: false, error: { code: "persistence_uncertain", message: "The alarm change was not durably stored; please retry." } };
   }
@@ -242,15 +250,14 @@ export class ProactivePanelService {
       if ("error" in wiredCreate) return { ok: false, error: wiredCreate.error };
       const fileCreate = await this.wireScheduleFile(wiredCreate.args, undefined, "file-workspace");
       if ("error" in fileCreate) return { ok: false, error: fileCreate.error };
-      const spec = validateCreateArgs(fileCreate.args, action.sessionId);
+      const spec = validateCreateArgs(fileCreate.args, action.sessionId, { defaultPrompt: this.deps.config.defaultPrompt });
       if ("code" in spec) return { ok: false, error: spec };
       const built = buildAlarm(action.sessionId, spec as CreateSpec, now);
       if ("code" in built) return { ok: false, error: built };
-      store.addAlarm(built.alarm);
       try {
-        await store.persist();
+        await store.commitAddAlarms([built.alarm]);
       } catch (error) {
-        return this.persistFailure("create", () => store.removeAlarm(built.alarm.id), error);
+        return this.persistFailure("create", error);
       }
       // A new handle materializes its children immediately.
       if (built.alarm.type === "file") await this.deps.syncNow?.().catch(() => undefined);
@@ -270,7 +277,7 @@ export class ProactivePanelService {
       if ("error" in wiredEdit) return { ok: false, error: wiredEdit.error };
       const fileEdit = await this.wireScheduleFile(wiredEdit.args, current.id, targetArgsOf(current.target));
       if ("error" in fileEdit) return { ok: false, error: fileEdit.error };
-      const spec = validateCreateArgs(fileEdit.args, current.ownerSessionId);
+      const spec = validateCreateArgs(fileEdit.args, current.ownerSessionId, { defaultPrompt: this.deps.config.defaultPrompt });
       if ("code" in spec) return { ok: false, error: spec };
       const built = buildAlarm(current.ownerSessionId, spec as CreateSpec, now);
       if ("code" in built) return { ok: false, error: built };
@@ -284,19 +291,26 @@ export class ProactivePanelService {
         runCount: current.runCount,
         lastRunAt: current.lastRunAt,
         status: "scheduled",
-        updatedAt: stamped
+        updatedAt: stamped,
+        // A single-row edit keeps the alarm's batch membership (the note is
+        // taken from the form: absent = cleared).
+        ...(current.batchId !== undefined ? { batchId: current.batchId } : {})
       };
-      store.replaceAlarm(updated);
       try {
-        await store.persist();
+        await store.commitReplaceAlarm(updated);
       } catch (error) {
-        return this.persistFailure("edit", () => store.replaceAlarm(current), error);
+        return this.persistFailure("edit", error);
       }
       if (updated.type === "file" || current.type === "file") await this.deps.syncNow?.().catch(() => undefined);
       this.deps.scheduler.requestDrive();
       return { ok: true };
     }
     if (action.kind === "cancel") {
+      // Existing semantics: any existing id may be cancelled — including a
+      // failed / completed / cancelled row. The panel's "clear" button on a
+      // failed row calls { kind: "cancel", id }, identical to the tool layer's
+      // proactive({ op: "cancel", id }); toggle / fire / edit keep rejecting
+      // failed / completed / cancelled / in-flight.
       const current = store.getAlarm(action.id);
       if (current === undefined) return { ok: false, error: { code: "not_found", message: "alarm " + action.id + " not found." } };
       const denied = this.guardOwnership(current, sessionId);
@@ -304,17 +318,124 @@ export class ProactivePanelService {
       // Cancelling a file handle cancels the subscription: its children go
       // with it, and a failed write restores the whole set.
       const children = current.type === "file" ? childrenOfHandle(store.listAlarms(), current.id) : [];
-      store.removeAlarm(action.id);
-      for (const child of children) store.removeAlarm(child.id);
       try {
-        await store.persist();
+        await store.commitRemoveAlarms([action.id, ...children.map((child) => child.id)]);
       } catch (error) {
-        return this.persistFailure("cancel", () => {
-          store.addAlarm(current);
-          for (const child of children) store.addAlarm(child);
-        }, error);
+        return this.persistFailure("cancel", error);
       }
       this.deps.scheduler.requestDrive();
+      return { ok: true };
+    }
+    if (action.kind === "create_spread") {
+      if (typeof action.sessionId !== "string" || action.sessionId === "") {
+        return { ok: false, error: { code: "invalid_trigger", message: "sessionId is required." } };
+      }
+      // The owner becomes the alarm's ownerSessionId: a blank or malformed
+      // owner is rejected even when the target_* fields are valid.
+      if (!isValidSessionId(action.sessionId)) {
+        return { ok: false, error: { code: "invalid_trigger", message: "sessionId must be a valid dsh session id." } };
+      }
+      if (sessionId !== undefined && action.sessionId !== sessionId) {
+        return { ok: false, error: { code: "scope_mismatch", message: "create_spread.sessionId must match the session scope." } };
+      }
+      if (!isRecord(action.args)) return { ok: false, error: { code: "bad_action", message: "create_spread.args must be an object." } };
+      const allowed = new Set([
+        "start_in_seconds", "end_in_seconds", "count", "min_gap_seconds",
+        "note", "prompt", "respect_quiet_hours", "min_idle_seconds", "target_session_id", "time_zone"
+      ]);
+      const rawArgs = action.args as Record<string, unknown>;
+      for (const key of Object.keys(rawArgs)) {
+        if (!allowed.has(key)) {
+          return { ok: false, error: { code: "invalid_trigger", message: "create_spread accepts only start_in_seconds, end_in_seconds, count, min_gap_seconds, note, prompt, respect_quiet_hours, min_idle_seconds, target_session_id, time_zone." } };
+        }
+      }
+      // Assemble the spread-create dialect shape: the 4 window fields nest
+      // under `spread`, the remaining knobs pass through verbatim.
+      const specArgs: Record<string, unknown> = {
+        spread: {
+          start_in_seconds: rawArgs["start_in_seconds"],
+          end_in_seconds: rawArgs["end_in_seconds"],
+          count: rawArgs["count"],
+          ...(rawArgs["min_gap_seconds"] !== undefined ? { min_gap_seconds: rawArgs["min_gap_seconds"] } : {})
+        }
+      };
+      for (const key of ["note", "prompt", "respect_quiet_hours", "min_idle_seconds", "target_session_id", "time_zone"]) {
+        if (rawArgs[key] !== undefined) specArgs[key] = rawArgs[key];
+      }
+      // time_zone wires through the one default chain; no wireWorkspace call —
+      // the closed spread dialect has no workspace target keys.
+      const wired = wireTimeZones(specArgs, this.deps.sessionEvents(action.sessionId));
+      const spec = validateSpreadCreateArgs(wired, action.sessionId, { defaultPrompt: this.deps.config.defaultPrompt });
+      if (isToolError(spec)) return { ok: false, error: spec };
+      const built = buildSpreadAlarms(action.sessionId, spec, now);
+      if (isToolError(built)) return { ok: false, error: built };
+      try {
+        await store.commitAddAlarms(built.alarms);
+      } catch (error) {
+        return this.persistFailure("create_spread", error);
+      }
+      this.deps.scheduler.requestDrive();
+      return { ok: true };
+    }
+    if (action.kind === "cancel_batch") {
+      const batchId = typeof action.batchId === "string" ? action.batchId.trim() : "";
+      if (batchId === "") return { ok: false, error: { code: "bad_action", message: "cancel_batch.batchId must be a non-empty string." } };
+      let outcome: { kind: "none" } | { kind: "forbidden"; owner: string } | { kind: "cancelled"; ids: string[] } | { kind: "duplicate"; id: string };
+      try {
+        outcome = await store.transactAlarms(() => {
+          // Only never-fired or failed members are cancelable: an in-flight
+          // alarm is a wake currently executing and must NEVER be deleted
+          // under it (nor completed/cancelled history, declared children, or
+          // file handles). Same predicate the client's count uses.
+          const all = store.listAlarms();
+          const targets = all.filter((a) => isBatchCancelable(a, batchId));
+          if (targets.length === 0) return { kind: "none" } as const;
+          // The store deletes by id (first match): a duplicated id anywhere in
+          // the table could make this batch delete hit a protected record of
+          // another session — refuse the whole operation, write nothing.
+          const idsToRemove = targets.map((a) => a.id);
+          const duplicateId = firstDuplicateAlarmId(all, idsToRemove);
+          if (duplicateId !== undefined) return { kind: "duplicate", id: duplicateId } as const;
+          if (sessionId !== undefined) {
+            const foreign = targets.find((a) => a.ownerSessionId !== sessionId);
+            if (foreign !== undefined) return { kind: "forbidden", owner: foreign.ownerSessionId } as const;
+          }
+          store.removeAlarms(idsToRemove);
+          return { kind: "cancelled", ids: idsToRemove } as const;
+        }, { persistWhen: (r) => r.kind === "cancelled" });
+      } catch (error) {
+        return this.persistFailure("cancel_batch", error);
+      }
+      if (outcome.kind === "duplicate") return { ok: false, error: { code: "corrupt_store", message: "duplicate alarm id detected; refusing batch delete" } };
+      if (outcome.kind === "none") return { ok: false, error: { code: "not_found", message: "no uncleared alarm in batch " + batchId + "." } };
+      if (outcome.kind === "forbidden") return { ok: false, error: { code: "forbidden", message: "batch " + batchId + " contains alarms owned by another session." } };
+      this.lastAction = { kind: "cancel_batch", removed: outcome.ids.length, batchId, at: new Date(now).toISOString() };
+      this.deps.scheduler.requestDrive();
+      return { ok: true };
+    }
+    if (action.kind === "purge_history") {
+      let outcome: { kind: "purged"; removed: number; ids: string[] } | { kind: "none" } | { kind: "duplicate"; id: string };
+      try {
+        outcome = await store.transactAlarms(() => {
+          const all = store.listAlarms();
+          const victims = all.filter((a) => isHistoryPurgeable(a, sessionId));
+          if (victims.length === 0) return { kind: "none" } as const;
+          // Deleting by id hits the FIRST record carrying that id: with a
+          // duplicated id in the table a "history row" delete could remove a
+          // protected record of another session/state instead — refuse whole.
+          const idsToRemove = victims.map((a) => a.id);
+          const duplicateId = firstDuplicateAlarmId(all, idsToRemove);
+          if (duplicateId !== undefined) return { kind: "duplicate", id: duplicateId } as const;
+          store.removeAlarms(idsToRemove);
+          return { kind: "purged", removed: victims.length, ids: idsToRemove } as const;
+        }, { persistWhen: (r) => r.kind === "purged" && r.removed > 0 });
+      } catch (error) {
+        return this.persistFailure("purge_history", error);
+      }
+      if (outcome.kind === "duplicate") return { ok: false, error: { code: "corrupt_store", message: "duplicate alarm id detected; refusing batch delete" } };
+      const removed = outcome.kind === "purged" ? outcome.removed : 0;
+      this.lastAction = { kind: "purge_history", removed, at: new Date(now).toISOString() };
+      if (removed > 0) this.deps.scheduler.requestDrive();
       return { ok: true };
     }
     if (action.kind === "toggle") {
@@ -346,11 +467,10 @@ export class ProactivePanelService {
         }
       }
       const updated: Alarm = { ...current, status: current.status === "paused" ? "scheduled" : "paused", nextDueAt: next, updatedAt: stamp };
-      store.replaceAlarm(updated);
       try {
-        await store.persist();
+        await store.commitReplaceAlarm(updated);
       } catch (error) {
-        return this.persistFailure("toggle", () => store.replaceAlarm(current), error);
+        return this.persistFailure("toggle", error);
       }
       // Pausing a handle must drop its children NOW, not up to a poll cycle
       // later (they would still fire once in the meantime).
@@ -370,11 +490,10 @@ export class ProactivePanelService {
         return { ok: false, error: { code: "invalid_action", message: "alarm " + action.id + " cannot fire in its current state." } };
       }
       const updated: Alarm = { ...current, status: "scheduled", nextDueAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() };
-      store.replaceAlarm(updated);
       try {
-        await store.persist();
+        await store.commitReplaceAlarm(updated);
       } catch (error) {
-        return this.persistFailure("fire", () => store.replaceAlarm(current), error);
+        return this.persistFailure("fire", error);
       }
       this.deps.scheduler.requestDrive();
       return { ok: true };

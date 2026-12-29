@@ -1,6 +1,6 @@
 {
-  "name": "dsh-proactive",
-  "version": "0.3.2",
+  "name": "dsh-proactive-yan",
+  "version": "0.4.0",
   "description": "Host-level proactive wake-ups for DeepSeek Harness: let the model schedule its own alarms (once / interval / cron with random jitter), wake cold sessions on time, gate model-initiated follow-ups with quiet hours and a daily budget, and reclaim silent wake turns with tombstone compaction; ships a web panel for alarm and history management. dsh-proactive：为 DeepSeek Harness 提供 host 级主动唤醒——模型自订闹钟（单次/循环/cron+随机抖动），冷会话到点自动 resume，安静时段与每日投递预算约束自主跟进，静默唤醒折叠压缩不污染上下文，自带 Web 面板管理闹钟与唤醒历史。",
   "type": "module",
   "main": "lib/index.js",
@@ -29,7 +29,7 @@
     "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
     "build:client": "node scripts/build-client.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json && node --test 'dist/test/*.test.js'",
+    "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js",
     "prepare": "npm run build",
     "prepublishOnly": "npm test",
     "release": "npm run test && npm version patch && npm pack --pack-destination /tmp",
@@ -80,28 +80,50 @@
     "node": ">=22.5"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4",
-    "@deepseek-ai/dsh-agent": "^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-session": "^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-session-persistence": "^0.2.0-rc.1 || ^0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.2.0-rc.1 || ^0.2.1-rc.2"
+    "@deepseek-ai/cordis": "^4.3.0",
+    "@deepseek-ai/dsh-agent": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-session": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-settings": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-workspace": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-projection-cache": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-host-webserver": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-data": "^0.4.0-rc.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-workspace": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-projection-cache": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-host-webserver": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session-data": {
+      "optional": true
+    }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.5",
-    "@deepseek-ai/cordis-plugin-loader": "1.0.6",
-    "@deepseek-ai/dsh-agent": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-connection": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-locale": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-conversation": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-settings": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-slots": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-session": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-session-persistence": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-settings": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-util-values": "0.2.1-rc.2",
+    "@deepseek-ai/cordis": "^4.3.0",
+    "@deepseek-ai/cordis-plugin-loader": "1.3.0",
+    "@deepseek-ai/dsh-agent": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-connection": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-locale": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session-persistence": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-util-values": "0.4.0-rc.1",
     "@types/node": "^22.20.1",
     "@types/react": "~18.3.31",
     "@types/react-dom": "^18.3.7",
@@ -110,19 +132,23 @@
     "react-dom": "^18.3.1",
     "schemastery": "^3.18.0",
     "typescript": "^5.9.3",
-    "@deepseek-ai/schemastery": "3.18.5",
-    "@deepseek-ai/dsh-client-ui-renderer": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-session": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-store": "0.2.1-rc.2"
+    "@deepseek-ai/schemastery": "3.21.0",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-session": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-store": "0.4.0-rc.1"
   },
   "author": "johnnren",
+  "contributors": [
+    "johnnren",
+    "Matsumi77"
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/john-walks-slow/dsh-proactive.git",
+    "url": "git+https://github.com/Matsumi77/proactive_Yan.git",
     "directory": "packages/dsh-proactive"
   },
-  "homepage": "https://github.com/john-walks-slow/dsh-proactive/tree/main/packages/dsh-proactive#readme",
+  "homepage": "https://github.com/Matsumi77/proactive_Yan/tree/main/packages/dsh-proactive#readme",
   "bugs": {
-    "url": "https://github.com/john-walks-slow/dsh-proactive/issues"
+    "url": "https://github.com/Matsumi77/proactive_Yan/issues"
   }
 }

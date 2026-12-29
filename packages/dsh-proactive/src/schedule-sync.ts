@@ -73,6 +73,12 @@ export interface ScheduleSyncStore {
   replaceAlarm(alarm: Alarm): void;
   removeAlarm(id: string): Alarm | undefined;
   persist(): Promise<void>;
+  /**
+   * Exclusive whole-table commit (ProactiveStore.transactAlarms): the apply
+   * pass runs under the commit lock and is persisted atomically. Absent on
+   * minimal test fakes, which fall back to the direct persist path.
+   */
+  transactAlarms?<T>(mutate: () => T, options?: { persistWhen?: (result: T) => boolean }): Promise<T>;
 }
 
 export interface ScheduleSyncDeps {
@@ -249,86 +255,110 @@ export async function syncScheduleFiles(deps: ScheduleSyncDeps): Promise<SyncSum
       }
     }
 
-    // Apply. This loop is synchronous: the only await window was the entry
+    // Apply. This block is synchronous: the only await window was the entry
     // preparation above, so re-reading the handle here is enough to make a
-    // concurrent cancel/pause win over a stale wish list.
-    for (const [alarmId, alarm] of desired) {
-      const sourceId = alarm.declared?.sourceId;
-      const handle = sourceId === undefined ? undefined : deps.store.getAlarm(sourceId);
-      if (sourceId === undefined || handle === undefined || handle.status !== "scheduled" || handle.type !== "file") {
-        const why = sourceId === undefined ? "no owner handle" : handle === undefined ? "handle vanished" : "handle is " + handle.status;
-        // Surfaced in summary.errors as well: the panel snapshot is the only
-        // durable trace of a skipped creation (cordis warn is not persisted).
-        summary.errors.push("entry " + String(alarm.declared?.entry) + " skipped: " + why + " during the sync.");
-        log("warn", "schedule files: handle for " + alarmId + " disappeared or was paused during the sync; not creating it.");
-        continue;
-      }
-      const existing = deps.store.getAlarm(alarmId);
-      if (existing !== undefined) {
-        // A pre-261009 record has no `sourceId` (and the earliest ones have no
-        // `declared` provenance at all): the same (file, entry) still derives
-        // the same id, so it is ADOPTED — re-pointed at the handle instead of
-        // being dropped and re-created (which would have lost its history).
-        const adoptable = existing.declared !== undefined || existing.ownerSessionId === LEGACY_DECLARED_OWNER;
-        if (!adoptable) {
-          log("warn", "schedule files: alarm id " + alarmId + " already exists as a regular alarm; entry skipped.");
+    // concurrent cancel/pause win over a stale wish list. The block runs
+    // inside the store's exclusive commit lock (transactAlarms): one atomic
+    // pass that either persists as a whole or rolls back as a whole, so an
+    // uncommitted wish list can never be carried to disk by another writer.
+    const applyPass = (): boolean => {
+      for (const [alarmId, alarm] of desired) {
+        const sourceId = alarm.declared?.sourceId;
+        const handle = sourceId === undefined ? undefined : deps.store.getAlarm(sourceId);
+        if (sourceId === undefined || handle === undefined || handle.status !== "scheduled" || handle.type !== "file") {
+          const why = sourceId === undefined ? "no owner handle" : handle === undefined ? "handle vanished" : "handle is " + handle.status;
+          // Surfaced in summary.errors as well: the panel snapshot is the only
+          // durable trace of a skipped creation (cordis warn is not persisted).
+          summary.errors.push("entry " + String(alarm.declared?.entry) + " skipped: " + why + " during the sync.");
+          log("warn", "schedule files: handle for " + alarmId + " disappeared or was paused during the sync; not creating it.");
           continue;
         }
-        if (existing.status === "in-flight") continue;
-        const unchanged = existing.declared !== undefined &&
-          existing.declared.hash === alarm.declared?.hash &&
-          existing.declared.sourceId === alarm.declared?.sourceId;
-        if (unchanged) continue;
-        deps.store.replaceAlarm(alarm);
-        summary.updated++;
-        summary.mutated = true;
-      } else {
-        deps.store.addAlarm(alarm);
-        summary.created++;
-        summary.mutated = true;
+        const existing = deps.store.getAlarm(alarmId);
+        if (existing !== undefined) {
+          // A pre-261009 record has no `sourceId` (and the earliest ones have no
+          // `declared` provenance at all): the same (file, entry) still derives
+          // the same id, so it is ADOPTED — re-pointed at the handle instead of
+          // being dropped and re-created (which would have lost its history).
+          const adoptable = existing.declared !== undefined || existing.ownerSessionId === LEGACY_DECLARED_OWNER;
+          if (!adoptable) {
+            log("warn", "schedule files: alarm id " + alarmId + " already exists as a regular alarm; entry skipped.");
+            continue;
+          }
+          if (existing.status === "in-flight") continue;
+          const unchanged = existing.declared !== undefined &&
+            existing.declared.hash === alarm.declared?.hash &&
+            existing.declared.sourceId === alarm.declared?.sourceId;
+          if (unchanged) continue;
+          deps.store.replaceAlarm(alarm);
+          summary.updated++;
+          summary.mutated = true;
+        } else {
+          deps.store.addAlarm(alarm);
+          summary.created++;
+          summary.mutated = true;
+        }
       }
-    }
 
-    // Remove: children whose handle is gone/inactive are orphans (this also
-    // cleans up pre-261009 records, which carry no sourceId), and children no
-    // longer backed by a parsed entry go too. Broken files and failed entries
-    // keep their alarms; an in-flight alarm finishes its occurrence first.
-    for (const alarm of [...deps.store.listAlarms()]) {
-      const declared = alarm.declared;
-      if (declared === undefined || alarm.status === "in-flight") continue;
-      // Backed by a parsed entry in THIS pass (created, adopted or kept):
-      // never remove it below, whatever its (possibly stale) sourceId says.
-      if (desired.has(alarm.id) || keptIds.has(alarm.id)) continue;
-      const sourceId = declared.sourceId;
-      const handleActive = sourceId !== undefined && activeHandleIds.has(sourceId);
-      if (!handleActive) {
+      // Remove: children whose handle is gone/inactive are orphans (this also
+      // cleans up pre-261009 records, which carry no sourceId), and children no
+      // longer backed by a parsed entry go too. Broken files and failed entries
+      // keep their alarms; an in-flight alarm finishes its occurrence first.
+      for (const alarm of [...deps.store.listAlarms()]) {
+        const declared = alarm.declared;
+        if (declared === undefined || alarm.status === "in-flight") continue;
+        // Backed by a parsed entry in THIS pass (created, adopted or kept):
+        // never remove it below, whatever its (possibly stale) sourceId says.
+        if (desired.has(alarm.id) || keptIds.has(alarm.id)) continue;
+        const sourceId = declared.sourceId;
+        const handleActive = sourceId !== undefined && activeHandleIds.has(sourceId);
+        if (!handleActive) {
+          deps.store.removeAlarm(alarm.id);
+          summary.removed++;
+          summary.mutated = true;
+          continue;
+        }
+        if (brokenHandleIds.has(sourceId)) continue;
         deps.store.removeAlarm(alarm.id);
         summary.removed++;
         summary.mutated = true;
-        continue;
       }
-      if (brokenHandleIds.has(sourceId)) continue;
-      deps.store.removeAlarm(alarm.id);
-      summary.removed++;
-      summary.mutated = true;
-    }
 
-    // Derived display value: the earliest child wake. With no candidates the
-    // previous value is kept (rewriting it every pass would churn the store).
-    for (const handle of handles) {
-      const candidates = deps.store.listAlarms().filter((alarm) =>
-        alarm.declared?.sourceId === handle.id && (alarm.status === "scheduled" || alarm.status === "in-flight"));
-      if (candidates.length === 0) continue;
-      const earliest = Math.min(...candidates.map((alarm) => instantEpoch(alarm.nextDueAt)));
-      if (!Number.isFinite(earliest)) continue;
-      const nextDueAt = new Date(earliest).toISOString();
-      const fresh = deps.store.getAlarm(handle.id);
-      if (fresh === undefined || fresh.nextDueAt === nextDueAt) continue;
-      deps.store.replaceAlarm({ ...fresh, nextDueAt });
-      summary.mutated = true;
-    }
+      // Derived display value: the earliest child wake. With no candidates the
+      // previous value is kept (rewriting it every pass would churn the store).
+      for (const handle of handles) {
+        const candidates = deps.store.listAlarms().filter((alarm) =>
+          alarm.declared?.sourceId === handle.id && (alarm.status === "scheduled" || alarm.status === "in-flight"));
+        if (candidates.length === 0) continue;
+        const earliest = Math.min(...candidates.map((alarm) => instantEpoch(alarm.nextDueAt)));
+        if (!Number.isFinite(earliest)) continue;
+        const nextDueAt = new Date(earliest).toISOString();
+        const fresh = deps.store.getAlarm(handle.id);
+        if (fresh === undefined || fresh.nextDueAt === nextDueAt) continue;
+        deps.store.replaceAlarm({ ...fresh, nextDueAt });
+        summary.mutated = true;
+      }
 
-    if (summary.mutated) await deps.store.persist().catch(() => undefined);
+      return summary.mutated;
+    };
+    const beforeApply = { created: summary.created, updated: summary.updated, removed: summary.removed };
+    if (deps.store.transactAlarms !== undefined) {
+      try {
+        // persistWhen: a no-op pass (hash unchanged / nothing to sync) must
+        // not rewrite alarms.json on every poll tick.
+        await deps.store.transactAlarms(applyPass, { persistWhen: (mutated) => mutated });
+      } catch (error) {
+        // The store restored the pre-pass snapshot: keep the summary honest.
+        summary.created = beforeApply.created;
+        summary.updated = beforeApply.updated;
+        summary.removed = beforeApply.removed;
+        summary.mutated = false;
+        log("error", "schedule files: sync pass was not persisted: " + (error instanceof Error ? error.message : String(error)));
+      }
+    } else {
+      // Minimal fakes without the commit lock keep the old direct path.
+      applyPass();
+      if (summary.mutated) await deps.store.persist().catch(() => undefined);
+    }
     // Per-entry failures must be visible, not just counted: cordis info/warn
     // is not persisted anywhere, so the summary (surfaced through the panel
     // snapshot) is the only durable-ish trace of WHICH entry dropped and why.

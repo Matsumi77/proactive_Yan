@@ -16,7 +16,7 @@ const ACTION_BODY_MAX_BYTES = 64 * 1024;
 const HEARTBEAT_MS = 15_000;
 
 export interface WebServerLike {
-  register(route: { kind: "exact" | "prefix"; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }): () => void;
+  register(route: { kind: "exact" | "prefix"; path: string; handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>; auth?: "required" | "anonymous" | "deny" | ((request: unknown) => "required" | "anonymous" | "deny") }): () => void;
 }
 
 function writeJson(res: ServerResponse, status: number, body: unknown): void {
@@ -59,24 +59,19 @@ async function readBoundedJson(req: IncomingMessage, maxBytes: number): Promise<
 }
 
 /**
- * Install the panel routes on ctx.webserver when available. Returns the
- * combined disposer (all disposers in sequence) or undefined when no
- * webserver is composed.
+ * Register the three panel routes on one webserver. Every route is explicitly
+ * `auth: "required"` (dsh 0.4): the browser panel's same-origin fetch/SSE
+ * carries the dsh auth cookie, while unauthenticated callers get rejected.
  */
-export function installPanelRoutes(
-  ctx: Context,
+function registerRoutes(
+  webserver: WebServerLike,
   service: ProactivePanelService,
   subscribe: (listener: () => void) => () => void
-): (() => void) | undefined {
-  const webserver = (ctx as unknown as { get: (name: string, strict?: boolean) => unknown }).get("webServer", false) as WebServerLike | undefined;
-  if (webserver === undefined || webserver === null) {
-    ctx.logger.info("dsh-proactive: no webserver composed; panel routes not installed.");
-    return undefined;
-  }
+): () => void {
   const disposers: Array<() => void> = [];
 
   disposers.push(
-    webserver.register({ kind: "exact", path: "/api/dsh-proactive/state", handler: (req, res) => {
+    webserver.register({ kind: "exact", path: "/api/dsh-proactive/state", auth: "required", handler: (req, res) => {
       void service.snapshot(sessionParam(req)).then(
         (snapshot) => writeJson(res, 200, snapshot),
         () => writeJson(res, 500, { code: "internal_error", message: "snapshot failed" })
@@ -85,7 +80,7 @@ export function installPanelRoutes(
   );
 
   disposers.push(
-    webserver.register({ kind: "exact", path: "/api/dsh-proactive/action", handler: (req, res) => {
+    webserver.register({ kind: "exact", path: "/api/dsh-proactive/action", auth: "required", handler: (req, res) => {
       if (req.method !== "POST") {
         writeJson(res, 405, { code: "bad_action", message: "POST required" });
         return;
@@ -104,7 +99,7 @@ export function installPanelRoutes(
   );
 
   disposers.push(
-    webserver.register({ kind: "exact", path: "/api/dsh-proactive/events", handler: (req, res) => {
+    webserver.register({ kind: "exact", path: "/api/dsh-proactive/events", auth: "required", handler: (req, res) => {
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-store",
@@ -136,4 +131,41 @@ export function installPanelRoutes(
   return () => {
     for (const dispose of disposers) dispose();
   };
+}
+
+/**
+ * Install the panel routes on ctx.webserver when available. When the webserver
+ * is not composed yet (plugin boot order), late-bind through ctx.inject so the
+ * routes appear as soon as the service does. Returns the combined disposer or
+ * undefined when neither path is available (headless profiles).
+ */
+export function installPanelRoutes(
+  ctx: Context,
+  service: ProactivePanelService,
+  subscribe: (listener: () => void) => () => void
+): (() => void) | undefined {
+  const webserver = (ctx as unknown as { get: (name: string, strict?: boolean) => unknown }).get("webServer", false) as WebServerLike | undefined;
+  if (webserver !== undefined && webserver !== null) {
+    return registerRoutes(webserver, service, subscribe);
+  }
+  if (typeof (ctx as unknown as { inject?: unknown }).inject === "function") {
+    const disposers: Array<() => void> = [];
+    const fiber = (ctx as unknown as { inject: (deps: string[], cb: (c: Context) => void) => { dispose?: () => unknown } }).inject(["webServer"], (webCtx) => {
+      const ws = (webCtx as unknown as { get: (name: string, strict?: boolean) => unknown }).get("webServer", false) as WebServerLike | undefined;
+      if (ws !== undefined && ws !== null) {
+        const dispose = registerRoutes(ws, service, subscribe);
+        disposers.push(dispose);
+      }
+    });
+    ctx.logger.info("dsh-proactive: webServer not composed yet; panel routes will bind when it appears.");
+    return () => {
+      while (disposers.length > 0) {
+        const dispose = disposers.pop();
+        dispose?.();
+      }
+      void fiber?.dispose?.();
+    };
+  }
+  ctx.logger.info("dsh-proactive: no webserver composed; panel routes not installed.");
+  return undefined;
 }
